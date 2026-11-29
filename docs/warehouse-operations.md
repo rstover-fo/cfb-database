@@ -175,6 +175,81 @@ ALTER ROLE postgres SET client_connection_check_interval = '10s';
 The operator applies that setting on the database. This repository does not
 apply it, and it has not been applied.
 
+## Player game EPA staged build
+
+Daily run #138 (2026-11-29) failed because `marts.player_game_epa` computed
+the current season live inside one `REFRESH` statement, which no longer
+finished inside the 2700-second limit and blocked `marts.player_season_epa`.
+The fix moves that computation out of the matview. Raising the timeout is not
+the remedy.
+
+Policy:
+
+- Every season lives in `analytics.player_game_epa_build`. Seasons 2014-2025
+  were built once by `migrations/022_player_epa_staged_build.sql`.
+- `src/pipelines/player_game_epa_build.py` maintains the current season
+  (`get_current_season()`) on every mart refresh. It recomputes the whole
+  season, a batch of 100 games per transaction (`DELETE` then `INSERT`), so
+  upstream corrections to earlier weeks propagate and games removed from
+  `stats.play_stats` are deleted. It then runs `ANALYZE` on the staging table.
+- `scripts/refresh_marts.py` runs the maintainer after `marts.play_epa` and
+  immediately before `marts.player_game_epa`, for every caller (daily load,
+  backfill finalize, manual refresh). A `--views` list without
+  `marts.player_game_epa` does not run it. If `marts.play_epa` failed, the
+  maintainer does not run. If the maintainer fails, `marts.player_game_epa`
+  counts as failed and `marts.player_season_epa` is blocked; the mart is never
+  refreshed from partly maintained staging.
+- Tripwires: each batch runs under a transaction-local 300-second
+  `statement_timeout`, and the maintainer fails when its total passes 900
+  seconds. Both fail loudly with the batch and game range in the message.
+  Expected: maintainer total and the `marts.player_game_epa` refresh each at
+  most 600 seconds. A run over that is a finding to investigate, not a reason
+  to raise either limit.
+- After the matview redefinition (below) is released, `marts.player_game_epa`
+  is a plain read of the staging table with no season literal, so nothing is
+  bumped each year.
+
+Manual fold or repair of one season (writes to the selected database):
+
+```bash
+python -m src.pipelines.player_game_epa_build --season 2026 --dry-run   # prints the plan and SQL
+python -m src.pipelines.player_game_epa_build --season 2026
+```
+
+Until the redefinition is released, the old matview keeps its `season <= 2025`
+history arm and live `season >= 2026` arm. It ignores staged 2026 rows, so
+the maintainer can run before the release without double counting, but the
+old live arm still runs, and can still time out, at every refresh.
+
+The redefinition is prepared as the mart release
+`deploys/mart-releases/player-game-epa.json` (011 and 012, with
+`public.get_player_game_log` declared as a consumer). The 011 guard refuses to
+release while any season in `stats.play_stats` has no staged rows. How the
+managed build used by the [catalog drift check](#catalog-drift-check) should
+reproduce a released mart definition is not yet decided; see the open question
+in the PR that introduced this section.
+
+## `advanced_team_stats` soft skip (daily load)
+
+Daily run #138 also lost the whole `stats` source, `play_stats` included,
+when `/stats/season/advanced` answered 502/504 after the client's transient
+retries. That one resource now skips the year on HTTP 502, 503 or 504, or on a
+read timeout, after retries. It logs a warning, the `load_season` summary
+prints a `[WARN] advanced_team_stats <year> ...` line, and the GitHub step
+summary gets an "advanced_team_stats year(s) skipped" section. The `stats`
+unit stays `ok`, and the table keeps the previous rows (merge on
+`(season, team)`) until the next good run. The statuses are
+`ADVANCED_TEAM_STATS_SOFT_STATUS` in `src/pipelines/sources/stats.py`.
+
+`stats` stays critical: 400, 401/403, 500, rate-limit exhaustion, an open
+quota circuit, the local request budget and connect errors still fail the
+resource, and any `play_stats` failure still fails the run, with or without
+`--tolerate-aggregate-timeouts`. Nothing fails the run if this endpoint stays
+down for many days; only the warning repeats. Readers are
+`scripts/build_features.py` and `scripts/screen_preseason_features.py`, which
+use the prior season's row, so a stale current-season day does not change
+them.
+
 ## Workflow refresh dependencies (F10)
 
 The daily workflow runs load/compute, calls the reusable flat-file workflow,

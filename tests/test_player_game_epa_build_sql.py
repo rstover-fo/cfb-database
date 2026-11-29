@@ -409,3 +409,101 @@ def test_batch_timeout_is_transaction_local(epa_db):
     build.maintain_season(epa_db, 2026, batch_timeout_seconds=7)
 
     assert _scalar(epa_db, "SHOW statement_timeout") == "123s"
+
+
+MART_012 = ROOT / "src/schemas/marts/012_player_season_epa.sql"
+
+
+def _apply(conn, path: Path) -> None:
+    with conn.cursor() as cur:
+        cur.execute(path.read_text())
+    conn.commit()
+
+
+def _column_types(conn, relation: str) -> list[tuple[str, str]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT attname::text, format_type(atttypid, atttypmod) FROM pg_attribute "
+            "WHERE attrelid = %s::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+            (relation,),
+        )
+        rows = cur.fetchall()
+    conn.commit()
+    return rows
+
+
+def _stage_history(conn) -> None:
+    """Stand-in for migration 022: stage 2025 with the same pipeline."""
+    build.maintain_season(conn, 2025)
+
+
+def test_new_definition_preserves_the_legacy_row_type(epa_db):
+    _seed(epa_db)
+    _stage_history(epa_db)
+    build.maintain_season(epa_db, 2026)
+    with epa_db.cursor() as cur:
+        cur.execute(
+            f"CREATE MATERIALIZED VIEW marts.legacy_player_game_epa AS SELECT {COLUMNS} "
+            "FROM analytics.player_game_epa_build WHERE season <= 2025 "
+            f"UNION ALL {LEGACY_LIVE_ARM}"
+        )
+    epa_db.commit()
+
+    _apply(epa_db, MART_011)
+
+    legacy = _column_types(epa_db, "marts.legacy_player_game_epa")
+    assert _column_types(epa_db, "marts.player_game_epa") == legacy
+    assert ("total_yards", "numeric") in legacy
+    # Same rows as well: history from staging, current season from the old arm.
+    new = f"SELECT {COLUMNS} FROM marts.player_game_epa"
+    old = f"SELECT {COLUMNS} FROM marts.legacy_player_game_epa"
+    assert _scalar(epa_db, f"SELECT count(*) FROM ({new} EXCEPT {old}) d") == 0
+    assert _scalar(epa_db, f"SELECT count(*) FROM ({old} EXCEPT {new}) d") == 0
+
+
+def test_new_definition_refreshes_concurrently_and_serves_all_seasons(epa_db):
+    _seed(epa_db)
+    _stage_history(epa_db)
+    build.maintain_season(epa_db, 2026)
+    _apply(epa_db, MART_011)
+    _apply(epa_db, MART_012)
+
+    # A correction lands, the maintainer runs, then the daily refresh.
+    with epa_db.cursor() as cur:
+        cur.execute("UPDATE marts.play_epa SET epa = 3.0 WHERE play_id = '100102'")
+    epa_db.commit()
+    build.maintain_season(epa_db, 2026)
+    epa_db.autocommit = True
+    try:
+        with epa_db.cursor() as cur:
+            cur.execute("REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa")
+            cur.execute("REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_season_epa")
+    finally:
+        epa_db.autocommit = False
+
+    staged = f"SELECT {COLUMNS} FROM analytics.player_game_epa_build"
+    mart = f"SELECT {COLUMNS} FROM marts.player_game_epa"
+    assert _scalar(epa_db, f"SELECT count(*) FROM ({staged} EXCEPT {mart}) d") == 0
+    assert _scalar(epa_db, f"SELECT count(*) FROM ({mart} EXCEPT {staged}) d") == 0
+    assert _rows(epa_db, "SELECT DISTINCT season FROM marts.player_game_epa") == [
+        (2025,),
+        (2026,),
+    ]
+    _assert_equals_legacy(epa_db)
+
+
+def test_release_guard_rejects_unfolded_current_season(epa_db):
+    _seed(epa_db)
+    _stage_history(epa_db)  # 2025 staged, 2026 never folded in
+
+    with pytest.raises(psycopg2.Error, match=r"no rows for season\(s\) \{2026\}"):
+        _apply(epa_db, MART_011)
+    epa_db.rollback()
+    assert _scalar(epa_db, "SELECT to_regclass('marts.player_game_epa') IS NULL")
+
+
+def test_new_definition_builds_on_an_empty_fixture(epa_db):
+    _apply(epa_db, MART_011)
+    _apply(epa_db, MART_012)
+
+    assert _scalar(epa_db, "SELECT count(*) FROM marts.player_game_epa") == 0

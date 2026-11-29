@@ -259,3 +259,76 @@ def test_cli_dry_run_prints_plan_and_connects_to_nothing(monkeypatch, capsys):
     assert "season 2026" in out
     assert build.DELETE_SQL in out
     assert "INSERT INTO analytics.player_game_epa_build" in out
+
+
+MART_011 = ROOT / "src/schemas/marts/011_player_game_epa.sql"
+RELEASE = ROOT / "deploys/mart-releases/player-game-epa.json"
+
+
+def _matview_create(sql_text: str) -> tuple[dict, str]:
+    for raw in json.loads(parser.parse_sql_json(sql_text))["stmts"]:
+        create = raw["stmt"].get("CreateTableAsStmt")
+        if create and create["objtype"] == "OBJECT_MATVIEW":
+            location = raw.get("stmt_location", 0)
+            text = sql_text.encode()[location : location + raw["stmt_len"]].decode()
+            return create, text
+    raise AssertionError("no CREATE MATERIALIZED VIEW")
+
+
+def test_mart_definition_has_no_live_arm():
+    create, text = _matview_create(MART_011.read_text())
+    assert set(_range_vars(create["query"])) == {"analytics.player_game_epa_build"}
+    assert "stats.play_stats" not in text
+    assert "marts.play_epa" not in text
+    assert "UNION" not in text.upper()
+    # The staged horizon is gone: no season bound to bump each year.
+    assert not re.search(r"\b\d{4}\b", text), text
+    assert "WHERE" not in text.upper()
+
+
+def test_mart_definition_keeps_column_order():
+    create, _text = _matview_create(MART_011.read_text())
+    names = [
+        target["ResTarget"].get("name")
+        or target["ResTarget"]["val"]["ColumnRef"]["fields"][-1]["String"]["sval"]
+        for target in create["query"]["SelectStmt"]["targetList"]
+    ]
+    assert names == [
+        "game_id",
+        "season",
+        "team",
+        "player_name",
+        "athlete_id",
+        "play_category",
+        "plays",
+        "total_epa",
+        "epa_per_play",
+        "success_rate",
+        "explosive_plays",
+        "total_yards",
+    ]
+
+
+def test_mart_file_sets_no_session_settings():
+    # Mart releases reject file-level SET/RESET.
+    for raw in json.loads(parser.parse_sql_json(MART_011.read_text()))["stmts"]:
+        assert "VariableSetStmt" not in raw["stmt"]
+
+
+def test_release_manifest_pins_current_files_and_closure():
+    from scripts.mart_release import load_release
+
+    manifest = load_release(RELEASE, ROOT)
+    assert [f.path for f in manifest.files] == [
+        "src/schemas/marts/011_player_game_epa.sql",
+        "src/schemas/marts/012_player_season_epa.sql",
+    ]
+    assert manifest.roots == ("marts.player_game_epa",)
+    assert {r.identity for r in manifest.restores} == {
+        "marts.player_game_epa",
+        "marts.player_season_epa",
+    }
+    game_log = "public.get_player_game_log(p_player_id text, p_season integer)"
+    assert manifest.consumers == (game_log,)
+    roles = {(v.role, game_log in v.covers) for v in manifest.validations}
+    assert {("anon", True), ("authenticated", True)} <= roles

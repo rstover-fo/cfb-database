@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "path": "src/schemas/marts/011_player_game_epa.sql",
+      "sha256": "88923e4eb9a02870221e8621376c1f67db944f5b71b6be4e2d7b123c8827164d"
+    },
+    {
+      "path": "src/schemas/marts/012_player_season_epa.sql",
+      "sha256": "726ff3b60796219f9d0c62da57d26710956c8d1785ce9b0de52f800a649585cf"
+    }
+  ],
+  "roots": [
+    "marts.player_game_epa"
+  ],
+  "restores": [
+    {
+      "kind": "relation",
+      "identity": "marts.player_game_epa"
+    },
+    {
+      "kind": "relation",
+      "identity": "marts.player_season_epa"
+    }
+  ],
+  "validations": [
+    {
+      "name": "player_game_epa_anon",
+      "role": "anon",
+      "query": "SELECT count(*) >= 0 FROM marts.player_game_epa",
+      "covers": []
+    },
+    {
+      "name": "player_game_epa_authenticated",
+      "role": "authenticated",
+      "query": "SELECT count(*) >= 0 FROM marts.player_game_epa",
+      "covers": []
+    },
+    {
+      "name": "player_season_epa_anon",
+      "role": "anon",
+      "query": "SELECT count(*) >= 0 FROM marts.player_season_epa",
+      "covers": []
+    },
+    {
+      "name": "player_season_epa_authenticated",
+      "role": "authenticated",
+      "query": "SELECT count(*) >= 0 FROM marts.player_season_epa",
+      "covers": []
+    },
+    {
+      "name": "player_game_epa_row_type",
+      "role": "authenticated",
+      "query": "SELECT array_agg(attname::text || ' ' || format_type(atttypid, atttypmod) ORDER BY attnum) = ARRAY['game_id bigint', 'season bigint', 'team character varying', 'player_name character varying', 'athlete_id character varying', 'play_category text', 'plays bigint', 'total_epa numeric(8,2)', 'epa_per_play numeric(6,4)', 'success_rate numeric(5,3)', 'explosive_plays bigint', 'total_yards numeric'] FROM pg_catalog.pg_attribute WHERE attrelid = 'marts.player_game_epa'::regclass AND attnum > 0 AND NOT attisdropped",
+      "covers": []
+    },
+    {
+      "name": "player_game_log_anon",
+      "role": "anon",
+      "query": "SELECT count(*) >= 0 FROM public.get_player_game_log('0', 2025)",
+      "covers": [
+        "public.get_player_game_log(p_player_id text, p_season integer)"
+      ]
+    },
+    {
+      "name": "player_game_log_authenticated",
+      "role": "authenticated",
+      "query": "SELECT count(*) >= 0 FROM public.get_player_game_log('0', 2025)",
+      "covers": [
+        "public.get_player_game_log(p_player_id text, p_season integer)"
+      ]
+    }
+  ],
+  "consumers": [
+    "public.get_player_game_log(p_player_id text, p_season integer)"
+  ]
+}

@@ -62,7 +62,6 @@ EXTERNAL_RELATIONS = frozenset(
         "stats.passing_player_season",
         "stats.passing_plays",
         "stats.passing_team_season",
-        "stats.play_stats",
         "stats.player_returning",
         "stats.player_season_stats",
         "stats.player_usage",
@@ -190,8 +189,11 @@ REFRESH_ASSETS = (
         "src/schemas/marts/001_team_season_summary.sql",
     ),
     RefreshAsset(
+        # Reads only the staging table. Its maintainer reads marts.play_epa and
+        # stats.play_stats; scripts/refresh_marts.py orders and blocks that step
+        # explicitly (src/pipelines/player_game_epa_build.py).
         "marts.player_game_epa",
-        ("analytics.player_game_epa_build", "marts.play_epa", "stats.play_stats"),
+        ("analytics.player_game_epa_build",),
         "src/schemas/marts/011_player_game_epa.sql",
     ),
     RefreshAsset(

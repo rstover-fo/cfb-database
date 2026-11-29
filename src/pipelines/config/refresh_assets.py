@@ -191,7 +191,8 @@ REFRESH_ASSETS = (
     RefreshAsset(
         # Reads only the staging table. Its maintainer reads marts.play_epa and
         # stats.play_stats; scripts/refresh_marts.py orders and blocks that step
-        # explicitly (src/pipelines/player_game_epa_build.py).
+        # and expands --changed plans for its inputs, outside this SQL lineage
+        # (src/pipelines/player_game_epa_build.py).
         "marts.player_game_epa",
         ("analytics.player_game_epa_build",),
         "src/schemas/marts/011_player_game_epa.sql",

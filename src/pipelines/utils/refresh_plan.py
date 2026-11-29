@@ -1,7 +1,7 @@
 """Pure, deterministic planning over the declared SQL refresh graph."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 
@@ -59,7 +59,15 @@ class RefreshGraph:
         views: Iterable[str] | None = None,
         changed: Iterable[str] | None = None,
         schema: str | None = None,
+        order_after: Mapping[str, Iterable[str]] | None = None,
     ) -> RefreshPlan:
+        """Select and order views.
+
+        ``order_after`` adds ordering-only constraints between selected views
+        (``{view: (must_precede, ...)}``) for work outside the SQL lineage,
+        such as a compute step that runs before ``view`` and reads the others.
+        It never selects views and never changes ``ancestors()``.
+        """
         if views is not None and changed is not None:
             raise ValueError("--views and --changed cannot be combined")
         roots = tuple(dict.fromkeys(changed)) if changed is not None else ()
@@ -89,13 +97,17 @@ class RefreshGraph:
             }
         # Subset planning considers transitive dependencies, not only direct
         # edges; an unselected intermediate view must not reverse their order.
-        pending = {name: set(self.ancestors(name)).intersection(selected) for name in selected}
+        extra = order_after or {}
+        pending = {
+            name: (set(self.ancestors(name)) | set(extra.get(name, ()))).intersection(selected)
+            for name in selected
+        }
         ordered = []
         while pending:
-            ready = min(
-                (name for name, parents in pending.items() if not parents),
-                key=self.order.__getitem__,
-            )
+            candidates = [name for name, parents in pending.items() if not parents]
+            if not candidates:
+                raise ValueError(f"refresh ordering cycle among: {sorted(pending)}")
+            ready = min(candidates, key=self.order.__getitem__)
             ordered.append(ready)
             del pending[ready]
             for parents in pending.values():

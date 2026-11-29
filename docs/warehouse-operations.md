@@ -201,7 +201,11 @@ Policy:
 - `scripts/refresh_marts.py` runs the maintainer after `marts.play_epa` and
   immediately before `marts.player_game_epa`, for every caller (daily load,
   backfill finalize, manual refresh). A `--views` list without
-  `marts.player_game_epa` does not run it. If `marts.play_epa` failed, the
+  `marts.player_game_epa` does not run it. `--changed` with one of the
+  maintainer's inputs (`core.plays` or another ancestor of `marts.play_epa`,
+  `marts.play_epa`, or `stats.play_stats`) also plans `marts.player_game_epa`
+  and its descendants, because the maintainer will rewrite the staging table.
+  The SQL registry still lists only the staging table as that view's input. If `marts.play_epa` failed, the
   maintainer does not run. If the maintainer fails, `marts.player_game_epa`
   counts as failed and `marts.player_season_epa` is blocked; the mart is never
   refreshed from partly maintained staging.

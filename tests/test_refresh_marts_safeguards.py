@@ -614,7 +614,8 @@ def test_termination_during_maintainer_stops_the_refresh(monkeypatch, caplog):
     assert "not refreshed" in caplog.text
 
 
-def test_misordered_plan_is_rejected(monkeypatch):
+def test_plan_orders_play_epa_first_even_when_registered_later(monkeypatch, capsys):
+    # No SQL edge links the two views; the maintainer's ordering constraint does.
     monkeypatch.setattr(
         runner,
         "REFRESH_GRAPH",
@@ -627,7 +628,124 @@ def test_misordered_plan_is_rejected(monkeypatch):
         ),
     )
     monkeypatch.setattr(runner, "get_db_url", lambda: pytest.fail("must not connect"))
-    assert runner.refresh_marts() == 1
+    monkeypatch.setattr("src.pipelines.config.years.get_current_season", lambda: 2026)
+
+    assert runner.refresh_marts(dry_run=True) == 0
+
+    out = capsys.readouterr().out
+    assert out.index("CONCURRENTLY marts.play_epa;") < out.index("maintain ")
+    assert out.index("maintain ") < out.index("CONCURRENTLY marts.player_game_epa;")
+
+
+def test_planner_order_after_rejects_a_cycle():
+    graph = RefreshGraph(
+        [
+            RefreshAsset("marts.a", ("core.x",), "test"),
+            RefreshAsset("marts.b", ("marts.a",), "test"),
+        ],
+        ["core.x"],
+    )
+    with pytest.raises(ValueError, match="ordering cycle"):
+        graph.plan(order_after={"marts.a": ("marts.b",)})
+    # Ordering only: a constraint never selects or adds lineage.
+    assert graph.plan(views=["marts.a"], order_after={"marts.a": ("marts.b",)}).views == (
+        "marts.a",
+    )
+    assert graph.ancestors("marts.a") == {"core.x"}
+
+
+@pytest.mark.parametrize("changed", ["core.plays", "marts.play_epa", "stats.play_stats"])
+def test_changed_maintainer_inputs_plan_the_player_epa_chain(changed):
+    plan = runner._plan_refresh(None, [changed], None)
+
+    assert plan.changed == (changed,)
+    views = plan.views
+    assert "marts.player_game_epa" in views
+    assert views.index("marts.player_game_epa") < views.index("marts.player_season_epa")
+    if changed == "core.plays":
+        assert views.index("marts.play_epa") < views.index("marts.player_game_epa")
+    else:
+        assert "marts.play_epa" not in views  # a changed root is assumed current
+
+
+def test_unrelated_changed_relation_does_not_plan_the_player_epa_chain():
+    views = runner._plan_refresh(None, ["ratings.sdv_ratings_weekly"], None).views
+    assert views and "marts.player_game_epa" not in views
+
+
+def test_changed_unknown_relation_is_still_rejected(monkeypatch):
+    monkeypatch.setattr(runner, "get_db_url", lambda: pytest.fail("must not connect"))
+    assert runner.refresh_marts(changed=["stats.play_statz"], dry_run=True) == 1
+    assert runner.refresh_marts(views=["marts.play_epa"], changed=["core.plays"]) == 1
+
+
+def test_changed_play_stats_dry_run_prints_the_maintainer(monkeypatch, capsys):
+    monkeypatch.setattr(runner, "get_db_url", lambda: pytest.fail("dry-run must not connect"))
+    monkeypatch.setattr("src.pipelines.config.years.get_current_season", lambda: 2026)
+
+    assert runner.refresh_marts(changed=["stats.play_stats"], dry_run=True) == 0
+
+    out = capsys.readouterr().out
+    assert "ANALYZE stats.play_stats;" in out
+    step = out.index("maintain analytics.player_game_epa_build season 2026")
+    assert step < out.index("CONCURRENTLY marts.player_game_epa;")
+    assert out.index("CONCURRENTLY marts.player_game_epa;") < out.index(
+        "CONCURRENTLY marts.player_season_epa;"
+    )
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        (
+            "core.plays",
+            [
+                "refresh marts.play_epa",
+                "maintain 2026",
+                "refresh marts.player_game_epa",
+                "refresh marts.player_season_epa",
+            ],
+        ),
+        (
+            "marts.play_epa",
+            ["maintain 2026", "refresh marts.player_game_epa", "refresh marts.player_season_epa"],
+        ),
+        (
+            "stats.play_stats",
+            ["maintain 2026", "refresh marts.player_game_epa", "refresh marts.player_season_epa"],
+        ),
+    ],
+)
+def test_changed_maintainer_input_runs_the_maintainer_chain(monkeypatch, changed, expected):
+    connection = MagicMock()
+    order = _patch_epa_chain(monkeypatch, connection)
+
+    assert runner.refresh_marts(changed=[changed]) == 0
+
+    assert [entry for entry in order if not entry.startswith("ANALYZE")] == expected
+    assert "ANALYZE stats.play_stats" in order
+
+
+def test_termination_as_the_maintainer_returns_does_not_publish(monkeypatch, caplog):
+    connection = MagicMock()
+    order = _patch_epa_chain(monkeypatch, connection)
+
+    def maintain(conn, season, *, cancel_event=None, **_kwargs):
+        # The signal lands after the last maintainer statement, e.g. while the
+        # maintainer is returning; maintain_season itself reports success.
+        order.append(f"maintain {season}")
+        signal.raise_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not cancel_event.is_set():
+            time.sleep(0.01)
+
+    monkeypatch.setattr(runner.epa_build, "maintain_season", maintain)
+
+    with caplog.at_level(logging.ERROR):
+        assert runner.refresh_marts() == 3
+
+    assert "refresh marts.player_game_epa" not in order
+    assert "not refreshing marts.player_game_epa" in caplog.text
 
 
 def test_registered_plans_order_play_epa_before_player_game_epa():

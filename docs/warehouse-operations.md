@@ -192,6 +192,12 @@ Policy:
   season, a batch of 100 games per transaction (`DELETE` then `INSERT`), so
   upstream corrections to earlier weeks propagate and games removed from
   `stats.play_stats` are deleted. It then runs `ANALYZE` on the staging table.
+- Each run records a receipt in `analytics.player_game_epa_build_seasons`
+  (one row per season). Before the first batch it sets `started_at` and clears
+  `completed_at`. It sets `completed_at` only after every batch, the final
+  `ANALYZE` and the budget check succeed and no termination signal arrived.
+  An interrupted run therefore leaves `completed_at` NULL even though its
+  first batches committed. The maintainer creates the table on its first run.
 - `scripts/refresh_marts.py` runs the maintainer after `marts.play_epa` and
   immediately before `marts.player_game_epa`, for every caller (daily load,
   backfill finalize, manual refresh). A `--views` list without
@@ -201,7 +207,11 @@ Policy:
   refreshed from partly maintained staging.
 - Tripwires: each batch runs under a transaction-local 300-second
   `statement_timeout`, and the maintainer fails when its total passes 900
-  seconds. Both fail loudly with the batch and game range in the message.
+  seconds. The final `ANALYZE` and the receipt update run under a local
+  timeout of whatever is left of the 900 seconds (at most 300), and the total
+  is checked again after them, so a slow `ANALYZE` fails the run instead of
+  running on under the 2700-second session limit. A failed `ANALYZE` within
+  the budget is only a warning. The batch failures name the batch and game range.
   Expected: maintainer total and the `marts.player_game_epa` refresh each at
   most 600 seconds. A run over that is a finding to investigate, not a reason
   to raise either limit.
@@ -224,7 +234,11 @@ old live arm still runs, and can still time out, at every refresh.
 The redefinition is prepared as the mart release
 `deploys/mart-releases/player-game-epa.json` (011 and 012, with
 `public.get_player_game_log` declared as a consumer). The 011 guard refuses to
-release while any season in `stats.play_stats` has no staged rows. How the
+release unless every season in `stats.play_stats` has staged rows and either
+a completed receipt or, with no receipt, lies in 2014-2025 (built atomically
+by migration 022). Staged rows alone do not prove a complete season, because
+the maintainer commits batch by batch. If the guard names a season, run the
+manual fold for it to completion and rerun the release. How the
 managed build used by the [catalog drift check](#catalog-drift-check) should
 reproduce a released mart definition is not yet decided; see the open question
 in the PR that introduced this section.

@@ -119,14 +119,36 @@ CREATE TABLE IF NOT EXISTS analytics.player_game_epa_build (
 CREATE UNIQUE INDEX IF NOT EXISTS player_game_epa_build_key
     ON analytics.player_game_epa_build (game_id, team, athlete_id, play_category);
 
--- Release guard: refuse to replace the two-arm definition while a season that
--- stats.play_stats holds is missing from staging (for example, the current
--- season was never folded in). An empty fixture (both tables empty) builds.
--- The season list walks idx_play_stats_season one value at a time instead of
--- scanning the table.
+-- Maintenance receipts, one row per season the maintainer has run. DDL is
+-- intentionally duplicated from RECEIPT_DDL in
+-- src/pipelines/player_game_epa_build.py, which creates the table at its first
+-- run; tests/test_player_game_epa_build.py keeps the two equal.
+CREATE TABLE IF NOT EXISTS analytics.player_game_epa_build_seasons (
+    season BIGINT PRIMARY KEY,
+    started_at TIMESTAMPTZ NOT NULL,
+    completed_at TIMESTAMPTZ,
+    games INTEGER,
+    batches INTEGER,
+    rows_inserted BIGINT
+);
+
+-- Release guard: refuse to replace the two-arm definition unless every season
+-- that stats.play_stats holds is completely staged. A season is complete when
+--   * it has staged rows, and
+--   * the maintainer's receipt for it is completed, or it has no receipt and
+--     lies in 2014-2025, the fixed range migrations/022 built atomically (one
+--     DO block, so it never commits a partial season).
+-- Staged rows alone are not enough: the maintainer commits each batch of games
+-- separately, so an interrupted first build leaves a season with rows for
+-- only its first batches. The maintainer resets the receipt before its first
+-- batch and completes it only after the whole season succeeded, so an
+-- interrupted run (first or later) leaves completed_at NULL.
+-- An empty fixture (both tables empty) builds. The season list walks
+-- idx_play_stats_season one value at a time instead of scanning the table.
 DO $$
 DECLARE
     missing BIGINT[];
+    incomplete BIGINT[];
 BEGIN
     WITH RECURSIVE play_stat_seasons AS (
         (SELECT season FROM stats.play_stats WHERE season IS NOT NULL
@@ -145,6 +167,27 @@ BEGIN
       );
     IF missing IS NOT NULL THEN
         RAISE EXCEPTION 'analytics.player_game_epa_build has no rows for season(s) % that stats.play_stats holds: fold them in first (python -m src.pipelines.player_game_epa_build --season <year>), then rerun this release. See docs/warehouse-operations.md.', missing;
+    END IF;
+
+    WITH RECURSIVE play_stat_seasons AS (
+        (SELECT season FROM stats.play_stats WHERE season IS NOT NULL
+         ORDER BY season LIMIT 1)
+        UNION ALL
+        SELECT (SELECT ps.season FROM stats.play_stats ps
+                WHERE ps.season > s.season ORDER BY ps.season LIMIT 1)
+        FROM play_stat_seasons s
+        WHERE s.season IS NOT NULL
+    )
+    SELECT array_agg(s.season ORDER BY s.season) INTO incomplete
+    FROM play_stat_seasons s
+    LEFT JOIN analytics.player_game_epa_build_seasons r ON r.season = s.season
+    WHERE s.season IS NOT NULL
+      AND CASE
+              WHEN r.season IS NOT NULL THEN r.completed_at IS NULL
+              ELSE s.season NOT BETWEEN 2014 AND 2025
+          END;
+    IF incomplete IS NOT NULL THEN
+        RAISE EXCEPTION 'analytics.player_game_epa_build has no completed maintenance for season(s) %: a run that stopped after some batches leaves only part of the season staged. Run python -m src.pipelines.player_game_epa_build --season <year> to completion, then rerun this release. See docs/warehouse-operations.md.', incomplete;
     END IF;
 END $$;
 

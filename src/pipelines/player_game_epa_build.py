@@ -19,6 +19,13 @@ Every run recomputes the whole season. There is deliberately no
 day, so upstream corrections in earlier weeks must reach the staging table.
 Games present in staging but gone from stats.play_stats are deleted.
 
+Each batch commits on its own, so an interrupted run leaves the season current
+per game, not per season. The receipt row in analytics.player_game_epa_build_seasons
+says which: a run marks the season started (completed_at NULL) before its
+first batch and completed only after every batch, the final ANALYZE and the
+budget check succeed. The marts/011 release guard refuses to publish a season
+whose receipt is not completed.
+
 scripts/refresh_marts.py calls maintain_season() after marts.play_epa and
 before marts.player_game_epa. The CLI below is the manual fold tool:
 
@@ -38,6 +45,10 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 STAGING_TABLE = "analytics.player_game_epa_build"
+# One row per season this maintainer has run: started_at is set and
+# completed_at cleared before the first batch; completed_at is set only after
+# the whole season succeeded. Read by the marts/011 release guard.
+RECEIPT_TABLE = "analytics.player_game_epa_build_seasons"
 MAINTAINED_VIEW = "marts.player_game_epa"
 # The maintainer reads this view, so it must be current (refreshed earlier in
 # the same plan, or assumed current when the plan does not include it).
@@ -152,6 +163,43 @@ HAVING COUNT(*) >= 3
 """
 
 
+# Duplicated in marts/011 (the release guard reads it) so that file stands
+# alone; tests/test_player_game_epa_build.py keeps the two equal. The
+# maintainer creates it because it must record receipts before 011 is released.
+RECEIPT_DDL = f"""CREATE TABLE IF NOT EXISTS {RECEIPT_TABLE} (
+    season BIGINT PRIMARY KEY,
+    started_at TIMESTAMPTZ NOT NULL,
+    completed_at TIMESTAMPTZ,
+    games INTEGER,
+    batches INTEGER,
+    rows_inserted BIGINT
+)"""
+
+RECEIPT_START_SQL = f"""
+INSERT INTO {RECEIPT_TABLE} (season, started_at)
+VALUES (%(season)s, clock_timestamp())
+ON CONFLICT (season) DO UPDATE
+SET started_at = EXCLUDED.started_at,
+    completed_at = NULL,
+    games = NULL,
+    batches = NULL,
+    rows_inserted = NULL
+RETURNING started_at
+"""
+
+# Matches only the run that wrote started_at, so a run that overlapped a newer
+# one cannot mark the newer run's season complete.
+RECEIPT_COMPLETE_SQL = f"""
+UPDATE {RECEIPT_TABLE}
+SET completed_at = clock_timestamp(),
+    games = %(games)s,
+    batches = %(batches)s,
+    rows_inserted = %(rows_inserted)s
+WHERE season = %(season)s
+  AND started_at = %(started_at)s
+  AND completed_at IS NULL
+"""
+
 DELETE_SQL = (
     f"DELETE FROM {STAGING_TABLE} "
     "WHERE season = %(season)s AND game_id = ANY(%(game_ids)s::bigint[])"
@@ -178,9 +226,21 @@ def batches(game_ids: Sequence[int], batch_size: int) -> list[list[int]]:
     return [ordered[i : i + batch_size] for i in range(0, len(ordered), batch_size)]
 
 
-def _set_local_timeout(cur, seconds: int) -> None:
+def _set_local_timeout(cur, seconds: float) -> None:
     # Transaction-local: reverts to the session value at commit/rollback.
-    cur.execute(LOCAL_STATEMENT_TIMEOUT_SQL, (str(int(seconds * 1000)),))
+    # At least 1 ms: 0 would mean no timeout at all.
+    cur.execute(LOCAL_STATEMENT_TIMEOUT_SQL, (str(max(1, int(seconds * 1000))),))
+
+
+def _start_receipt(conn, season: int, *, timeout_seconds: int):
+    """Mark the season's maintenance started (not completed) and commit."""
+    with conn.cursor() as cur:
+        _set_local_timeout(cur, timeout_seconds)
+        cur.execute(RECEIPT_DDL)
+        cur.execute(RECEIPT_START_SQL, {"season": season})
+        started_at = cur.fetchone()[0]
+    conn.commit()
+    return started_at
 
 
 def season_game_ids(conn, season: int, *, timeout_seconds: int) -> list[int]:
@@ -211,11 +271,13 @@ def maintain_season(
 
     Each batch DELETEs and re-INSERTs its games in one transaction under a
     transaction-local statement_timeout, then commits, so the staging table
-    is consistent per game even if a later batch fails. Raises
-    PlayerGameEpaBuildError on a statement failure or timeout, on exceeding
-    the total budget, and (as PlayerGameEpaBuildCancelled) when
-    ``cancel_event`` is set between batches. The caller must not refresh
-    marts.player_game_epa after a raise.
+    is consistent per game even if a later batch fails. The season's receipt
+    is reset to "started" before the first batch and marked completed only
+    when the call returns. Raises PlayerGameEpaBuildError on a statement
+    failure or timeout, on exceeding the total budget (the final ANALYZE
+    included), and (as PlayerGameEpaBuildCancelled) when ``cancel_event`` is
+    set between batches or by the time the final ANALYZE ends. The caller must
+    not refresh marts.player_game_epa after a raise.
     """
     _require_positive("season", season)
     _require_positive("batch_size", batch_size)
@@ -236,6 +298,27 @@ def maintain_season(
             raise PlayerGameEpaBuildError(message)
         raise PlayerGameEpaBuildError(f"{message}: {exc}") from exc
 
+    def _raise_if_cancelled(moment: str) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            raise PlayerGameEpaBuildCancelled(
+                f"termination signal received {moment} of season {season}; "
+                f"{STAGING_TABLE} is current per game, not per season"
+            )
+
+    def _remaining_timeout() -> float:
+        # A statement after the last batch may use what is left of the total
+        # budget, and never more than one batch's timeout.
+        return min(float(batch_timeout_seconds), total_budget_seconds - _elapsed())
+
+    try:
+        started_at = _start_receipt(conn, season, timeout_seconds=batch_timeout_seconds)
+    except Exception as exc:  # noqa: BLE001 - surfaced as a build failure
+        _fail(f"Could not record the start of season {season} in {RECEIPT_TABLE}", exc)
+
     try:
         game_ids = season_game_ids(conn, season, timeout_seconds=batch_timeout_seconds)
     except Exception as exc:  # noqa: BLE001 - surfaced as a build failure
@@ -254,15 +337,7 @@ def maintain_season(
     deleted_total = 0
     inserted_total = 0
     for index, batch in enumerate(plan, start=1):
-        if cancel_event is not None and cancel_event.is_set():
-            try:
-                conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-            raise PlayerGameEpaBuildCancelled(
-                f"termination signal received before batch {index}/{len(plan)} of "
-                f"season {season}; {STAGING_TABLE} is current per game, not per season"
-            )
+        _raise_if_cancelled(f"before batch {index}/{len(plan)}")
         if _elapsed() > total_budget_seconds:
             _fail(
                 f"{STAGING_TABLE} season {season} exceeded its {total_budget_seconds}s "
@@ -297,14 +372,18 @@ def maintain_season(
             clock() - batch_start,
         )
 
-    if _elapsed() > total_budget_seconds:
+    _raise_if_cancelled("after the last batch")
+    if _elapsed() >= total_budget_seconds:
         _fail(
             f"{STAGING_TABLE} season {season} exceeded its {total_budget_seconds}s "
             f"budget ({_elapsed():.1f}s)"
         )
 
+    # Bounded by the rest of the budget: after the last commit the session
+    # timeout (2700 s in refresh_marts) would otherwise apply.
     try:
         with conn.cursor() as cur:
+            _set_local_timeout(cur, _remaining_timeout())
             cur.execute(ANALYZE_SQL)
         conn.commit()
     except Exception as exc:  # noqa: BLE001 - statistics are best effort
@@ -313,6 +392,45 @@ def maintain_season(
             conn.rollback()
         except Exception:  # noqa: BLE001
             pass
+
+    # A signal that cancelled the ANALYZE above was swallowed with it.
+    _raise_if_cancelled("during the final ANALYZE")
+    if _elapsed() >= total_budget_seconds:
+        _fail(
+            f"{STAGING_TABLE} season {season} exceeded its {total_budget_seconds}s "
+            f"budget during the final ANALYZE ({_elapsed():.1f}s)"
+        )
+
+    try:
+        with conn.cursor() as cur:
+            _set_local_timeout(cur, _remaining_timeout())
+            cur.execute(
+                RECEIPT_COMPLETE_SQL,
+                {
+                    "season": season,
+                    "started_at": started_at,
+                    "games": len(game_ids),
+                    "batches": len(plan),
+                    "rows_inserted": inserted_total,
+                },
+            )
+            completed = cur.rowcount
+    except Exception as exc:  # noqa: BLE001 - surfaced as a build failure
+        _fail(f"Could not record the completion of season {season} in {RECEIPT_TABLE}", exc)
+    if completed != 1:
+        _fail(
+            f"{RECEIPT_TABLE} season {season} was restarted by another maintenance run "
+            "before this one finished; not recording it as complete"
+        )
+    if _elapsed() > total_budget_seconds:
+        _fail(
+            f"{STAGING_TABLE} season {season} exceeded its {total_budget_seconds}s "
+            f"budget before its receipt committed ({_elapsed():.1f}s)"
+        )
+    try:
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001 - surfaced as a build failure
+        _fail(f"Could not commit the completion of season {season} in {RECEIPT_TABLE}", exc)
 
     result = MaintainResult(
         season=season,
@@ -338,6 +456,11 @@ def maintain_season(
 def dry_run_lines(season: int, batch_size: int = DEFAULT_BATCH_SIZE) -> list[str]:
     return [
         f"-- maintain {STAGING_TABLE} season {season} in batches of {batch_size} game(s)",
+        "-- mark the season started (not completed), in one transaction:",
+        LOCAL_STATEMENT_TIMEOUT_SQL + ";",
+        RECEIPT_DDL + ";",
+        RECEIPT_START_SQL.strip() + ";",
+        "COMMIT;",
         "-- game list:",
         SEASON_GAME_IDS_SQL.strip() + ";",
         "-- per batch, in one transaction:",
@@ -345,8 +468,14 @@ def dry_run_lines(season: int, batch_size: int = DEFAULT_BATCH_SIZE) -> list[str
         DELETE_SQL + ";",
         batch_sql().strip() + ";",
         "COMMIT;",
-        "-- after the last batch:",
+        "-- after the last batch, each bounded by the rest of the total budget:",
+        LOCAL_STATEMENT_TIMEOUT_SQL + ";",
         ANALYZE_SQL + ";",
+        "COMMIT;",
+        "-- only if every batch, the budget, and no termination signal allowed it:",
+        LOCAL_STATEMENT_TIMEOUT_SQL + ";",
+        RECEIPT_COMPLETE_SQL.strip() + ";",
+        "COMMIT;",
     ]
 
 

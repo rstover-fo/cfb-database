@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "src/schemas/marts/011_player_game_epa.sql",
-      "sha256": "88923e4eb9a02870221e8621376c1f67db944f5b71b6be4e2d7b123c8827164d"
+      "sha256": "7ecf4b4becdfa35c6f43d8ee2796f923a9acabdfb86216108e74abef3ee7e4db"
     },
     {
       "path": "src/schemas/marts/012_player_season_epa.sql",

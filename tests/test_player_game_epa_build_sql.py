@@ -509,6 +509,107 @@ def test_release_guard_rejects_unfolded_current_season(epa_db):
     assert _scalar(epa_db, "SELECT to_regclass('marts.player_game_epa') IS NULL")
 
 
+class _CancelAfter:
+    """A cancel event that reports set after ``calls`` checks."""
+
+    def __init__(self, calls: int):
+        self.calls = calls
+
+    def is_set(self) -> bool:
+        self.calls -= 1
+        return self.calls < 0
+
+
+def _receipt(conn, season):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT completed_at IS NOT NULL, games, batches "
+            "FROM analytics.player_game_epa_build_seasons WHERE season = %s",
+            (season,),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return row
+
+
+def _interrupt_after_first_batch(conn, season=2026) -> None:
+    with pytest.raises(build.PlayerGameEpaBuildCancelled, match="before batch 2/2"):
+        build.maintain_season(conn, season, batch_size=1, cancel_event=_CancelAfter(1))
+
+
+def _assert_guard_rejects_incomplete(conn, seasons: str) -> None:
+    with pytest.raises(
+        psycopg2.Error, match=rf"no completed maintenance for season\(s\) \{{{seasons}\}}"
+    ):
+        _apply(conn, MART_011)
+    conn.rollback()
+    assert _scalar(conn, "SELECT to_regclass('marts.player_game_epa') IS NULL")
+
+
+def test_completed_run_records_its_receipt(epa_db):
+    _seed(epa_db)
+    build.maintain_season(epa_db, 2026, batch_size=1)
+    assert _receipt(epa_db, 2026) == (True, 2, 2)
+
+
+def test_release_guard_rejects_an_interrupted_initial_build(epa_db):
+    _seed(epa_db)
+    _stage_history(epa_db)
+    _interrupt_after_first_batch(epa_db)
+
+    # Game 1001 committed, so a rows-per-season check alone would pass.
+    assert _rows(
+        epa_db,
+        "SELECT DISTINCT game_id FROM analytics.player_game_epa_build WHERE season = 2026",
+    ) == [(1001,)]
+    assert _receipt(epa_db, 2026) == (False, None, None)
+    _assert_guard_rejects_incomplete(epa_db, "2026")
+
+    # Completing the season is what the guard asks for.
+    build.maintain_season(epa_db, 2026, batch_size=1)
+    _apply(epa_db, MART_011)
+    _assert_equals_legacy(epa_db)
+
+
+def test_release_guard_rejects_an_interrupted_rerun(epa_db):
+    _seed(epa_db)
+    _stage_history(epa_db)
+    build.maintain_season(epa_db, 2026, batch_size=1)
+    assert _receipt(epa_db, 2026)[0]
+
+    _interrupt_after_first_batch(epa_db)
+
+    assert _receipt(epa_db, 2026) == (False, None, None)
+    _assert_guard_rejects_incomplete(epa_db, "2026")
+
+
+def test_release_guard_accepts_migration_022_history_without_a_receipt(epa_db):
+    _seed(epa_db)
+    with epa_db.cursor() as cur:
+        # Stand-in for 022's atomic build: rows, no receipt.
+        cur.execute(
+            "INSERT INTO analytics.player_game_epa_build VALUES "
+            "(901, 2025, 'Texas', 'Tex Arm', 'QB3', 'passing', 3, 1.50, 0.5000, 1.000, 1, 15), "
+            "(1001, 2026, 'Alabama', 'Quinn Back', 'QB1', 'passing', "
+            "4, 2.00, 0.5000, 0.750, 2, 30)"
+        )
+    epa_db.commit()
+
+    # 2026 is outside 022's range, so rows without a receipt are not enough.
+    build_receipts = "SELECT to_regclass('analytics.player_game_epa_build_seasons') IS NULL"
+    assert _scalar(epa_db, build_receipts)
+    _assert_guard_rejects_incomplete(epa_db, "2026")
+
+    build.maintain_season(epa_db, 2026)
+    _apply(epa_db, MART_011)
+
+    assert _rows(epa_db, "SELECT DISTINCT season FROM marts.player_game_epa") == [
+        (2025,),
+        (2026,),
+    ]
+    assert _rows(epa_db, "SELECT season FROM analytics.player_game_epa_build_seasons") == [(2026,)]
+
+
 def test_new_definition_builds_on_an_empty_fixture(epa_db):
     _apply(epa_db, MART_011)
     _apply(epa_db, MART_012)

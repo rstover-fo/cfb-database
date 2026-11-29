@@ -596,6 +596,35 @@ def _append_github_step_summary_player_success_game(skips: list[str]) -> None:
         )
 
 
+def _append_github_step_summary_advanced_team_stats(skips: list[str]) -> None:
+    """Surface skipped advanced_team_stats years where the log truncation hides them.
+
+    Same best-effort contract as the other step-summary writers.
+    """
+    if not skips:
+        return
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    lines = [
+        "\n### Warning: advanced_team_stats year(s) skipped\n",
+        "CFBD /stats/season/advanced failed after retries (HTTP 502/503/504 or "
+        "read timeout) for the year(s) below. The stats load continued, and "
+        "downstream steps were not skipped. Existing rows stay in place; merge "
+        "catches up on the next successful run.\n",
+    ]
+    for skip in skips:
+        lines.append(f"- {skip}\n")
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("".join(lines))
+    except OSError as e:
+        logger.warning(
+            "Could not write GITHUB_STEP_SUMMARY advanced_team_stats warning (%s); continuing",
+            e,
+        )
+
+
 def _append_github_step_summary_warning(
     tolerated: list[str], streaks: dict, streak_limit: int
 ) -> None:
@@ -805,7 +834,9 @@ def load_season(
         run_wepa_pipeline,
     )
     from src.pipelines.sources.stats import (
+        reset_advanced_team_stats_skips,
         reset_player_success_game_skips,
+        take_advanced_team_stats_skips,
         take_player_success_game_skips,
     )
     from src.pipelines.utils.rate_limiter import get_rate_limiter
@@ -919,6 +950,7 @@ def load_season(
     # A previous in-process call (or a test) must not leak week skips into
     # this run's summary. The resource appends during the stats extract.
     reset_player_success_game_skips()
+    reset_advanced_team_stats_skips()
 
     # Map source names to runner functions
     game_stats_runner = (
@@ -1118,6 +1150,11 @@ def load_season(
         print(f"  [WARN] {skip}")
     if player_success_game_skips:
         _append_github_step_summary_player_success_game(player_success_game_skips)
+    advanced_team_stats_skips = take_advanced_team_stats_skips()
+    for skip in advanced_team_stats_skips:
+        print(f"  [WARN] {skip}")
+    if advanced_team_stats_skips:
+        _append_github_step_summary_advanced_team_stats(advanced_team_stats_skips)
     print(f"{'=' * 60}")
     if errors:
         _append_github_step_summary_failures(results)
@@ -1139,6 +1176,7 @@ def load_season(
         "errors": errors,
         "tolerated": tolerated_names,
         "player_success_game_skips": player_success_game_skips,
+        "advanced_team_stats_skips": advanced_team_stats_skips,
         "results": results,
     }
 

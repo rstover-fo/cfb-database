@@ -1637,3 +1637,328 @@ class TestGameAdvancedResource:
             schema = resource.compute_table_schema()
             pk_columns = {name for name, col in schema["columns"].items() if col.get("primary_key")}
             assert pk_columns == {"game_id", "team"}
+
+
+def _advanced_rows(year: int) -> list[dict]:
+    return [{"team": "Alabama", "conference": "SEC", "offense": {"ppa": 0.3}, "year": year}]
+
+
+def _read_timeout() -> httpx.ReadTimeout:
+    return httpx.ReadTimeout(
+        "The read operation timed out",
+        request=httpx.Request("GET", "https://api.collegefootballdata.com/stats/season/advanced"),
+    )
+
+
+def _run_advanced(side_effect, years=(2026,)):
+    from src.pipelines.sources.stats import advanced_team_stats_resource
+
+    with (
+        patch("src.pipelines.sources.stats.get_client") as mock_get_client,
+        patch("src.pipelines.sources.stats.make_request", side_effect=side_effect),
+    ):
+        mock_get_client.return_value = MagicMock()
+        return list(advanced_team_stats_resource(years=list(years)))
+
+
+def _assert_advanced_raises(error: BaseException, expected_type: type) -> BaseException:
+    from dlt.extract.exceptions import ResourceExtractionError
+
+    from src.pipelines.sources.stats import (
+        reset_advanced_team_stats_skips,
+        take_advanced_team_stats_skips,
+    )
+
+    reset_advanced_team_stats_skips()
+    with pytest.raises(ResourceExtractionError) as raised:
+        _run_advanced(error)
+    assert isinstance(raised.value.__cause__, expected_type)
+    assert take_advanced_team_stats_skips() == []
+    return raised.value.__cause__
+
+
+class TestAdvancedTeamStatsSoftSkip:
+    """Daily run #138: /stats/season/advanced 502/504 must not fail the source."""
+
+    @pytest.mark.parametrize("status", [502, 503, 504])
+    def test_502_after_retries_skips_and_records(self, status, caplog):
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+
+        reset_advanced_team_stats_skips()
+        with caplog.at_level("WARNING", logger="src.pipelines.sources.stats"):
+            assert _run_advanced(_http_error(status)) == []
+
+        skips = take_advanced_team_stats_skips()
+        assert len(skips) == 1
+        assert "advanced_team_stats 2026" in skips[0]
+        assert f"HTTP {status}" in skips[0]
+        assert any("advanced_team_stats 2026" in r.message for r in caplog.records)
+
+    def test_read_timeout_after_retries_skips_and_records(self):
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+
+        reset_advanced_team_stats_skips()
+        assert _run_advanced(_read_timeout()) == []
+        skips = take_advanced_team_stats_skips()
+        assert len(skips) == 1
+        assert "ReadTimeout" in skips[0]
+
+    def test_skip_continues_to_next_year(self):
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+
+        reset_advanced_team_stats_skips()
+        requested: list[int] = []
+
+        def side_effect(_client, endpoint, params=None):
+            assert endpoint == "/stats/season/advanced"
+            requested.append(params["year"])
+            if params["year"] == 2025:
+                raise _http_error(504)
+            return _advanced_rows(params["year"])
+
+        rows = _run_advanced(side_effect, years=(2025, 2026))
+
+        assert requested == [2025, 2026]
+        assert [row["season"] for row in rows] == [2026]
+        skips = take_advanced_team_stats_skips()
+        assert len(skips) == 1
+        assert "advanced_team_stats 2025" in skips[0]
+
+    def test_success_yields_rows_and_records_no_skip(self):
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+
+        reset_advanced_team_stats_skips()
+        rows = _run_advanced(lambda _c, _e, params=None: _advanced_rows(params["year"]))
+        assert len(rows) == 1
+        assert rows[0]["season"] == 2026
+        assert rows[0]["team"] == "Alabama"
+        assert take_advanced_team_stats_skips() == []
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_auth_401_403_still_raise(self, status):
+        cause = _assert_advanced_raises(_http_error(status), httpx.HTTPStatusError)
+        assert cause.response.status_code == status
+
+    def test_400_still_raises(self):
+        cause = _assert_advanced_raises(_http_error(400), httpx.HTTPStatusError)
+        assert cause.response.status_code == 400
+
+    def test_500_still_raises(self):
+        cause = _assert_advanced_raises(_http_error(500), httpx.HTTPStatusError)
+        assert cause.response.status_code == 500
+
+    def test_rate_limit_circuit_open_still_raises(self):
+        from src.pipelines.utils.api_client import RateLimitCircuitOpen
+
+        _assert_advanced_raises(RateLimitCircuitOpen("quota is spent"), RateLimitCircuitOpen)
+
+    def test_rate_limit_exhausted_still_raises(self):
+        from src.pipelines.utils.api_client import RateLimitExhausted
+
+        _assert_advanced_raises(RateLimitExhausted("rate limited"), RateLimitExhausted)
+
+    def test_request_budget_exhausted_still_raises(self):
+        from src.pipelines.sources.base import RequestBudgetExhausted
+
+        _assert_advanced_raises(
+            RequestBudgetExhausted("API budget exhausted"), RequestBudgetExhausted
+        )
+
+    def test_connect_error_still_raises(self):
+        error = httpx.ConnectError(
+            "connection refused",
+            request=httpx.Request("GET", "https://api.collegefootballdata.com/x"),
+        )
+        _assert_advanced_raises(error, httpx.ConnectError)
+
+    def test_connect_timeout_still_raises(self):
+        error = httpx.ConnectTimeout(
+            "connect timed out",
+            request=httpx.Request("GET", "https://api.collegefootballdata.com/x"),
+        )
+        _assert_advanced_raises(error, httpx.ConnectTimeout)
+
+
+class TestAdvancedTeamStatsThroughRealClient:
+    """The caught types are the ones CFBDClient really raises after its retries."""
+
+    def _client(self, handler):
+        from src.pipelines.utils.api_client import CFBDClient, RateLimitBreaker
+
+        client = CFBDClient(api_key="fixture", breaker=RateLimitBreaker())
+        client._client.close()
+        client._client = httpx.Client(
+            base_url=CFBDClient.BASE_URL, transport=httpx.MockTransport(handler)
+        )
+        return client
+
+    def _run(self, handler, years=(2026,)):
+        from src.pipelines.sources.stats import advanced_team_stats_resource
+
+        calls: list[str] = []
+
+        def counting(request: httpx.Request) -> httpx.Response:
+            calls.append(request.url.path)
+            return handler(request)
+
+        limiter = MagicMock()
+        limiter.check_budget.return_value = True
+        with (
+            patch(
+                "src.pipelines.sources.stats.get_client",
+                side_effect=lambda: self._client(counting),
+            ),
+            patch("src.pipelines.sources.base.get_rate_limiter", return_value=limiter),
+            patch("src.pipelines.utils.api_client.time.sleep") as sleep,
+        ):
+            rows = list(advanced_team_stats_resource(years=list(years)))
+        return rows, calls, sleep
+
+    @pytest.mark.parametrize("status", [502, 504])
+    def test_exhausted_5xx_from_the_client_is_skipped(self, status):
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+        from src.pipelines.utils.api_client import CFBDClient
+
+        reset_advanced_team_stats_skips()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.params["year"] == "2025":
+                return httpx.Response(status)
+            return httpx.Response(200, json=[{"team": "Alabama"}])
+
+        rows, calls, sleep = self._run(handler, years=(2025, 2026))
+
+        # Every transient retry was spent on 2025 before the skip.
+        attempts = CFBDClient.TRANSIENT_MAX_RETRIES + 1
+        assert calls == ["/stats/season/advanced"] * (attempts + 1)
+        assert sleep.call_count == CFBDClient.TRANSIENT_MAX_RETRIES
+        assert rows == [{"team": "Alabama", "season": 2026}]
+        skips = take_advanced_team_stats_skips()
+        assert len(skips) == 1
+        assert f"advanced_team_stats 2025 exhausted retries (HTTP {status})" in skips[0]
+
+    def test_exhausted_read_timeout_from_the_client_is_skipped(self):
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+
+        reset_advanced_team_stats_skips()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+
+        rows, _calls, _sleep = self._run(handler)
+        assert rows == []
+        skips = take_advanced_team_stats_skips()
+        assert len(skips) == 1
+        assert "ReadTimeout" in skips[0]
+
+    def test_401_from_the_client_still_raises(self):
+        from dlt.extract.exceptions import ResourceExtractionError
+
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+
+        reset_advanced_team_stats_skips()
+        with pytest.raises(ResourceExtractionError) as raised:
+            self._run(lambda _request: httpx.Response(401))
+        assert isinstance(raised.value.__cause__, httpx.HTTPStatusError)
+        assert raised.value.__cause__.response.status_code == 401
+        assert take_advanced_team_stats_skips() == []
+
+
+def _drive_stats_source(make_request_side_effect, years=(2026,)):
+    """Extract every resource of stats_source with make_request patched per endpoint.
+
+    Returns rows grouped by resource name. dlt raises if any resource raises,
+    which is the source-level failure the daily load sees.
+    """
+    from src.pipelines.sources.stats import stats_source
+
+    rows: dict[str, list[dict]] = {}
+    with (
+        patch("src.pipelines.sources.stats.get_client", return_value=MagicMock()),
+        patch("src.pipelines.sources.stats.make_request", side_effect=make_request_side_effect),
+    ):
+        source = stats_source(years=list(years))
+        for name, resource in source.resources.items():
+            rows[name] = list(resource)
+    return rows
+
+
+def _stats_endpoint_router(failing_endpoint: str, error: BaseException):
+    def side_effect(_client, endpoint, params=None):
+        if endpoint == failing_endpoint:
+            raise error
+        if endpoint == "/games":
+            if params.get("seasonType") == "regular":
+                return [{"id": 401, "completed": True, "season": 2026}]
+            return []
+        if endpoint == "/plays/stats":
+            return [
+                {
+                    "gameId": params["gameId"],
+                    "playId": "4011",
+                    "athleteId": "9",
+                    "statType": "Rush",
+                    "stat": 4,
+                    "season": 2026,
+                }
+            ]
+        if endpoint == "/stats/season/advanced":
+            return _advanced_rows(params["year"])
+        return []
+
+    return side_effect
+
+
+class TestStatsSourceDegradation:
+    def test_advanced_504_does_not_stop_play_stats(self):
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+
+        reset_advanced_team_stats_skips()
+        rows = _drive_stats_source(
+            _stats_endpoint_router("/stats/season/advanced", _http_error(504))
+        )
+
+        assert rows["advanced_team_stats"] == []
+        assert len(rows["play_stats"]) == 1
+        assert rows["play_stats"][0]["gameId"] == 401
+        assert len(take_advanced_team_stats_skips()) == 1
+
+    def test_play_stats_502_still_raises(self):
+        from dlt.extract.exceptions import ResourceExtractionError
+
+        from src.pipelines.sources.stats import (
+            reset_advanced_team_stats_skips,
+            take_advanced_team_stats_skips,
+        )
+
+        reset_advanced_team_stats_skips()
+        with pytest.raises(ResourceExtractionError) as raised:
+            _drive_stats_source(_stats_endpoint_router("/plays/stats", _http_error(502)))
+
+        assert isinstance(raised.value.__cause__, httpx.HTTPStatusError)
+        assert raised.value.__cause__.response.status_code == 502
+        assert take_advanced_team_stats_skips() == []

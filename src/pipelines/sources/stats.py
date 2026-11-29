@@ -60,6 +60,41 @@ def _note_player_success_game_skip(
     _player_success_game_skips.append(message)
 
 
+# Daily run #138: /stats/season/advanced answered 502/504 past the client's
+# transient retries and took the whole stats source (play_stats included) down
+# with it. These statuses, and a read timeout that outlasted the same retries,
+# skip that year for this one resource only. 400/401/403/500, quota, local
+# budget, and connect errors still raise. Edit this set in review, not in code.
+ADVANCED_TEAM_STATS_SOFT_STATUS = frozenset({502, 503, 504})
+_advanced_team_stats_skips: list[str] = []
+
+
+def reset_advanced_team_stats_skips() -> None:
+    """Drop recorded advanced_team_stats skips (tests and the start of a load)."""
+    _advanced_team_stats_skips.clear()
+
+
+def take_advanced_team_stats_skips() -> list[str]:
+    """Return recorded skips and clear them so a later summary does not repeat them."""
+    found = list(_advanced_team_stats_skips)
+    _advanced_team_stats_skips.clear()
+    return found
+
+
+def _note_advanced_team_stats_skip(year: int, error: BaseException) -> None:
+    if isinstance(error, httpx.HTTPStatusError):
+        detail = f"HTTP {error.response.status_code}"
+    else:
+        detail = f"{type(error).__name__}: {error}"
+    message = (
+        f"advanced_team_stats {year} exhausted retries ({detail}); skipping this "
+        "year and continuing. Existing rows stay; merge catches up on the next "
+        "successful run"
+    )
+    logger.warning(message)
+    _advanced_team_stats_skips.append(message)
+
+
 ADVANCED_BOX_HEALTH_WINDOW = 10
 ADVANCED_BOX_HEALTH_5XX_TRIP = 5
 ADVANCED_BOX_PROBE_FALLBACK_GAME_ID = 401836219
@@ -276,6 +311,17 @@ def player_season_stats_resource(years: list[int]) -> Iterator[dict]:
 def advanced_team_stats_resource(years: list[int]) -> Iterator[dict]:
     """Load advanced team statistics (EPA, success rates, etc).
 
+    A 502/503/504 or a read timeout that survived the client's transient
+    retries skips that year and continues. Raising would fail the whole stats
+    source (dlt discards every sibling resource, play_stats included) and the
+    daily load -- Daily run #138 lost the run to a 502/504 from
+    /stats/season/advanced. The skip is logged and recorded for the
+    load_season summary. The table merges on (season, team), so a skipped day
+    leaves the previous rows in place. Everything else still raises: 400,
+    401/403, 500, a quota circuit open, rate-limit exhaustion, the local
+    request budget, and connect or pool timeouts (a different signal; see
+    advanced_game_stats_resource).
+
     Args:
         years: List of years to load stats for
     """
@@ -284,7 +330,16 @@ def advanced_team_stats_resource(years: list[int]) -> Iterator[dict]:
         for year in years:
             logger.info(f"Loading advanced team stats for {year}...")
 
-            data = make_request(client, "/stats/season/advanced", params={"year": year})
+            try:
+                data = make_request(client, "/stats/season/advanced", params={"year": year})
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in ADVANCED_TEAM_STATS_SOFT_STATUS:
+                    _note_advanced_team_stats_skip(year, e)
+                    continue
+                raise
+            except httpx.ReadTimeout as e:
+                _note_advanced_team_stats_skip(year, e)
+                continue
 
             for stat in data:
                 stat["season"] = year

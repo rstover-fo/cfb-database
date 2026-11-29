@@ -457,3 +457,182 @@ def test_cli_rejects_non_positive_timeouts(monkeypatch, flag, value):
         runner.main()
 
     assert exit_info.value.code == 2
+
+
+def epa_chain_graph():
+    # The registered player-EPA chain plus an independent view. Registration
+    # order puts play_epa first, as in src/pipelines/config/refresh_assets.py.
+    return RefreshGraph(
+        [
+            RefreshAsset("marts.play_epa", ("core.plays",), "test"),
+            RefreshAsset("marts.player_game_epa", ("analytics.player_game_epa_build",), "test"),
+            RefreshAsset("marts.player_season_epa", ("marts.player_game_epa",), "test"),
+            RefreshAsset("marts.independent", (), "test"),
+        ],
+        ["core.plays", "analytics.player_game_epa_build", "stats.play_stats"],
+    )
+
+
+def _patch_epa_chain(monkeypatch, connection, *, maintain_ok=True, failing=()):
+    monkeypatch.setattr(runner, "REFRESH_GRAPH", epa_chain_graph())
+    monkeypatch.setattr(runner, "get_db_url", lambda: "postgresql://test")
+    monkeypatch.setattr(psycopg2, "connect", lambda _url: connection)
+    cursor, calls = _session_calls(connection)
+    order = []
+
+    def execute(sql, params=None):
+        calls.append((sql, params))
+        if isinstance(sql, str) and sql.startswith("ANALYZE"):
+            order.append(sql)
+
+    cursor.execute.side_effect = execute
+
+    def refresh(name, *_args, **_kwargs):
+        order.append(f"refresh {name}")
+        return name not in failing
+
+    def maintain(conn, season, *, cancel_event=None, **_kwargs):
+        order.append(f"maintain {season}")
+        assert conn is connection
+        assert cancel_event is not None
+        if not maintain_ok:
+            raise runner.epa_build.PlayerGameEpaBuildError("batch 1/15 failed: statement timeout")
+
+    monkeypatch.setattr(runner, "refresh_view", refresh)
+    monkeypatch.setattr(runner.epa_build, "maintain_season", maintain)
+    monkeypatch.setattr("src.pipelines.config.years.get_current_season", lambda: 2026)
+    return order
+
+
+def test_player_epa_build_maintained_after_play_epa_before_player_game_epa(monkeypatch):
+    connection = MagicMock()
+    order = _patch_epa_chain(monkeypatch, connection)
+
+    assert runner.refresh_marts() == 0
+
+    assert order.index("ANALYZE stats.play_stats") < order.index("refresh marts.play_epa")
+    assert order.index("refresh marts.play_epa") < order.index("maintain 2026")
+    assert order.index("maintain 2026") < order.index("refresh marts.player_game_epa")
+    assert order.index("refresh marts.player_game_epa") < order.index(
+        "refresh marts.player_season_epa"
+    )
+    assert order.count("maintain 2026") == 1
+
+
+def test_maintainer_failure_fails_player_game_epa_and_blocks_player_season_epa(monkeypatch, caplog):
+    connection = MagicMock()
+    order = _patch_epa_chain(monkeypatch, connection, maintain_ok=False)
+
+    with caplog.at_level(logging.ERROR):
+        assert runner.refresh_marts() == 2
+
+    refreshed = [entry for entry in order if entry.startswith("refresh ")]
+    assert refreshed == ["refresh marts.play_epa", "refresh marts.independent"]
+    assert "maintainer failed" in caplog.text
+    assert "statement timeout" in caplog.text
+    assert "Blocked marts.player_season_epa" in caplog.text
+
+
+def test_play_epa_failure_blocks_maintainer_and_player_game_epa(monkeypatch, caplog):
+    connection = MagicMock()
+    order = _patch_epa_chain(monkeypatch, connection, failing={"marts.play_epa"})
+
+    with caplog.at_level(logging.ERROR):
+        assert runner.refresh_marts() == 3
+
+    assert not any(entry.startswith("maintain") for entry in order)
+    assert "refresh marts.player_game_epa" not in order
+    assert "refresh marts.player_season_epa" not in order
+    assert "refresh marts.independent" in order
+    assert "Blocked marts.player_game_epa after upstream failure: ['marts.play_epa']" in (
+        caplog.text
+    )
+
+
+def test_dry_run_prints_maintainer_step_and_executes_nothing(monkeypatch, capsys):
+    monkeypatch.setattr(runner, "REFRESH_GRAPH", epa_chain_graph())
+    monkeypatch.setattr(runner, "get_db_url", lambda: pytest.fail("dry-run must not connect"))
+    monkeypatch.setattr(psycopg2, "connect", lambda _url: pytest.fail("dry-run must not connect"))
+    monkeypatch.setattr(
+        runner.epa_build,
+        "maintain_season",
+        lambda *_a, **_k: pytest.fail("dry-run must not maintain"),
+    )
+    monkeypatch.setattr("src.pipelines.config.years.get_current_season", lambda: 2026)
+
+    assert runner.refresh_marts(dry_run=True) == 0
+
+    output = capsys.readouterr().out
+    step = output.index("maintain analytics.player_game_epa_build season 2026")
+    assert output.count("maintain analytics.player_game_epa_build") == 1
+    assert output.index("REFRESH MATERIALIZED VIEW CONCURRENTLY marts.play_epa;") < step
+    assert step < output.index("REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa;")
+    assert "ANALYZE stats.play_stats;" in output
+
+
+def test_views_subset_without_player_game_epa_does_not_run_maintainer(monkeypatch):
+    connection = MagicMock()
+    order = _patch_epa_chain(monkeypatch, connection)
+
+    assert runner.refresh_marts(views=["marts.play_epa", "marts.independent"]) == 0
+
+    assert not any(entry.startswith("maintain") for entry in order)
+    assert "ANALYZE stats.play_stats" not in order
+
+
+def test_views_with_only_player_game_epa_runs_maintainer(monkeypatch):
+    # Unselected parents are assumed current, as for any targeted refresh.
+    connection = MagicMock()
+    order = _patch_epa_chain(monkeypatch, connection)
+
+    assert runner.refresh_marts(views=["marts.player_game_epa"]) == 0
+
+    assert order[-2:] == ["maintain 2026", "refresh marts.player_game_epa"]
+    assert "ANALYZE stats.play_stats" in order
+
+
+def test_termination_during_maintainer_stops_the_refresh(monkeypatch, caplog):
+    connection = MagicMock()
+    order = _patch_epa_chain(monkeypatch, connection)
+
+    def maintain(conn, season, *, cancel_event=None, **_kwargs):
+        order.append(f"maintain {season}")
+        signal.raise_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not cancel_event.is_set():
+            time.sleep(0.01)
+        raise runner.epa_build.PlayerGameEpaBuildCancelled("before batch 2/15")
+
+    monkeypatch.setattr(runner.epa_build, "maintain_season", maintain)
+
+    with caplog.at_level(logging.WARNING):
+        # player_game_epa failed (1) + player_season_epa and independent not refreshed (2)
+        assert runner.refresh_marts() == 3
+
+    assert "refresh marts.player_game_epa" not in order
+    connection.cancel.assert_called()
+    assert "not refreshed" in caplog.text
+
+
+def test_misordered_plan_is_rejected(monkeypatch):
+    monkeypatch.setattr(
+        runner,
+        "REFRESH_GRAPH",
+        RefreshGraph(
+            [
+                RefreshAsset("marts.player_game_epa", ("core.x",), "test"),
+                RefreshAsset("marts.play_epa", ("core.x",), "test"),
+            ],
+            ["core.x"],
+        ),
+    )
+    monkeypatch.setattr(runner, "get_db_url", lambda: pytest.fail("must not connect"))
+    assert runner.refresh_marts() == 1
+
+
+def test_registered_plans_order_play_epa_before_player_game_epa():
+    from src.pipelines.utils.refresh_plan import REFRESH_GRAPH
+
+    for kwargs in ({}, {"schema": "marts"}, {"views": ["marts.player_game_epa", "marts.play_epa"]}):
+        views = REFRESH_GRAPH.plan(**kwargs).views
+        assert views.index("marts.play_epa") < views.index("marts.player_game_epa"), kwargs

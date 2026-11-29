@@ -325,7 +325,14 @@ def test_maintainer_equals_legacy_live_arm(epa_db, batch_size):
     assert qb[6] == 4  # garbage-time plays excluded
     wr = next(row for row in staged if row[4] == "WR1")
     assert wr[6] == 4  # Reception + Target counted once per play
-    assert wr[3] == "Rob One"  # MAX over the spelling variants
+    # MAX over the spelling variants, under this database's collation (not Python's ordering).
+    expected_name = _scalar(
+        epa_db,
+        "SELECT max(athlete_name) FROM stats.play_stats "
+        "WHERE game_id = 1001 AND athlete_id = 'WR1'",
+    )
+    assert expected_name in {"R. One", "Rob One"}
+    assert wr[3] == expected_name
     assert _rows(epa_db, "SELECT DISTINCT season FROM analytics.player_game_epa_build") == [(2026,)]
 
 

@@ -4,32 +4,22 @@ marts.player_game_epa was rewritten to attribute per-play EPA via CFBD's
 authoritative stats.play_stats athlete link table (keyed on athlete_id) instead
 of parsing player names out of play_text. This module covers:
 
-* a pure unit test (no DB) that parses the stat_type -> role VALUES mapping out
-  of the mart SQL and asserts no stat_type is assigned to more than one role
-  (which would double-credit a play);
+* a pure unit test (no DB) that reads the stat_type -> role mapping from its
+  single source, src/pipelines/player_game_epa_build.py::STAT_TYPE_ROLES (the
+  mart no longer computes anything itself), and asserts no stat_type is
+  assigned to more than one role (which would double-credit a play);
 * DB-gated tests (via the `db_conn` fixture, which skips when no Postgres
   credentials are configured) that verify the live mart has athlete_id
   populated, exposes the new 'receiving' category, and is free of duplicate
   (game_id, athlete_id, play_category) rows.
 """
 
-import re
-from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-PLAYER_GAME_EPA_SQL = PROJECT_ROOT / "src" / "schemas" / "marts" / "011_player_game_epa.sql"
-
-# The mapping tuples in the mart look like ('Completion', 'passing'). Every
-# mapping row's role is one of the three known play_category values, which lets
-# us pull exactly the mapping out of the file without depending on surrounding
-# whitespace or CTE structure.
-_MAPPING_RE = re.compile(r"\(\s*'([^']+)'\s*,\s*'(passing|rushing|receiving)'\s*\)")
+from src.pipelines.player_game_epa_build import STAT_TYPE_ROLES
 
 
 def _parse_stat_type_roles() -> list[tuple[str, str]]:
-    """Return the [(stat_type, role), ...] mapping declared in the mart SQL."""
-    sql = PLAYER_GAME_EPA_SQL.read_text()
-    return _MAPPING_RE.findall(sql)
+    """Return the [(stat_type, role), ...] mapping the staged build uses."""
+    return list(STAT_TYPE_ROLES)
 
 
 def _fetch_one(conn, query, params=None):
@@ -44,11 +34,12 @@ def _fetch_one(conn, query, params=None):
 
 
 class TestStatTypeRoleMapping:
-    """Parse the mapping VALUES block straight out of the mart SQL."""
+    """The mapping the maintainer applies (equal to migration 022's; see
+    tests/test_player_game_epa_build.py)."""
 
     def test_mapping_is_present(self):
         mapping = _parse_stat_type_roles()
-        assert mapping, "No stat_type -> role VALUES mapping found in 011_player_game_epa.sql"
+        assert mapping, "No stat_type -> role mapping in STAT_TYPE_ROLES"
 
     def test_no_stat_type_assigned_to_multiple_roles(self):
         """A stat_type mapped to two roles would credit one play to two

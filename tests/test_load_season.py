@@ -1707,3 +1707,121 @@ class TestPlayerSuccessGameSkipSurfacesInTheRunSummary:
         step_summary = summary_path.read_text()
         assert "player_success_game week(s) skipped" in step_summary
         assert "2026 regular week 3" in step_summary
+
+
+class TestAdvancedTeamStatsSkipSurfacesInTheRunSummary:
+    """Daily run #138: an exhausted /stats/season/advanced year stays inside stats.
+
+    The resource warns and continues, so stats stays ok and the run stays
+    green. A failure of the stats source itself still fails the run, with or
+    without --tolerate-aggregate-timeouts: stats is not a non-critical source.
+    """
+
+    @staticmethod
+    def _stats_runner(*_args, **_kwargs):
+        from src.pipelines.sources.stats import (
+            advanced_team_stats_resource,
+            team_season_stats_resource,
+        )
+
+        advanced = list(advanced_team_stats_resource(years=[2026]))
+        sibling = list(team_season_stats_resource(years=[2026]))
+        return f"advanced_rows={len(advanced)} sibling_rows={len(sibling)}"
+
+    @staticmethod
+    def _make_request(_client, endpoint, params=None):
+        if endpoint == "/stats/season/advanced":
+            raise _http_status_error(504, "/stats/season/advanced?year=2026")
+        if endpoint == "/stats/season":
+            return [{"team": "Alabama", "statName": "points", "statValue": 30}]
+        return []
+
+    def _load(self, **kwargs):
+        with (
+            patch("src.pipelines.run.run_stats_pipeline", side_effect=self._stats_runner),
+            patch("src.pipelines.run.run_ratings_pipeline", return_value="ratings ok"),
+            patch("src.pipelines.sources.stats.get_client", return_value=MagicMock()),
+            patch("src.pipelines.sources.stats.make_request", side_effect=self._make_request),
+            patch(_GET_RATE_LIMITER, return_value=_mock_rate_limiter()),
+        ):
+            return load_season(
+                season=2026, sources=["stats", "ratings"], skip_refresh=True, **kwargs
+            )
+
+    def test_advanced_team_stats_skip_keeps_stats_ok_and_run_green(self, monkeypatch, capsys):
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+        summary = self._load()
+
+        assert summary["results"]["stats"]["status"] == "ok"
+        assert summary["results"]["ratings"]["status"] == "ok"
+        assert summary["errors"] == 0
+        assert "sibling_rows=1" in summary["results"]["stats"]["info"]
+        skips = summary["advanced_team_stats_skips"]
+        assert len(skips) == 1
+        assert "advanced_team_stats 2026" in skips[0]
+        assert "HTTP 504" in skips[0]
+        assert summary["player_success_game_skips"] == []
+        output = capsys.readouterr().out
+        assert "[WARN] advanced_team_stats 2026" in output
+        assert "[OK  ] stats" in output
+        assert "2 succeeded, 0 failed (incl. partial)" in output
+
+    def test_advanced_team_stats_skip_written_to_step_summary(self, monkeypatch, tmp_path):
+        summary_path = tmp_path / "step_summary.md"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+
+        self._load()
+
+        step_summary = summary_path.read_text()
+        assert "advanced_team_stats year(s) skipped" in step_summary
+        assert "advanced_team_stats 2026" in step_summary
+
+    def test_step_summary_write_failure_does_not_crash(self, monkeypatch, tmp_path, caplog):
+        # A directory path makes open(..., "a") raise IsADirectoryError (OSError).
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path))
+
+        summary = self._load()
+
+        assert summary["errors"] == 0
+        assert any(
+            "Could not write GITHUB_STEP_SUMMARY advanced_team_stats warning" in r.message
+            for r in caplog.records
+        )
+
+    def test_advanced_team_stats_skips_reset_between_loads(self, monkeypatch):
+        from src.pipelines.sources.stats import _advanced_team_stats_skips
+
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+        # A leftover from an earlier in-process call must not reach this summary.
+        _advanced_team_stats_skips.append("stale skip from an earlier load")
+        with (
+            patch("src.pipelines.run.run_ratings_pipeline", return_value="ratings ok"),
+            patch(_GET_RATE_LIMITER, return_value=_mock_rate_limiter()),
+        ):
+            summary = load_season(season=2026, sources=["ratings"], skip_refresh=True)
+
+        assert summary["advanced_team_stats_skips"] == []
+
+        first = self._load()
+        second = self._load()
+        assert len(first["advanced_team_stats_skips"]) == 1
+        assert len(second["advanced_team_stats_skips"]) == 1
+
+    def test_stats_source_failure_still_fails_run_with_tolerance_flag(self, capsys):
+        def raise_stats_504(*_args, **_kwargs):
+            try:
+                raise _http_status_error(504, "/plays/stats?gameId=401")
+            except httpx.HTTPStatusError as exc:
+                raise RuntimeError("Pipeline execution failed at step=extract") from exc
+
+        with (
+            patch("src.pipelines.run.run_stats_pipeline", side_effect=raise_stats_504),
+            patch(_GET_RATE_LIMITER, return_value=_mock_rate_limiter()),
+        ):
+            summary = _load_with_tolerance(sources=["stats"])
+
+        assert summary["results"]["stats"]["status"] == "error"
+        assert summary["errors"] >= 1
+        assert summary["tolerated"] == []
+        assert summary["advanced_team_stats_skips"] == []
+        assert "[FAIL] stats" in capsys.readouterr().out

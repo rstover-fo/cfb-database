@@ -24,7 +24,8 @@ from datetime import datetime
 
 import dlt
 
-from src.pipelines.utils.refresh_plan import REFRESH_GRAPH
+from src.pipelines import player_game_epa_build as epa_build
+from src.pipelines.utils.refresh_plan import REFRESH_GRAPH, RefreshPlan
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -254,7 +255,115 @@ def _external_ancestors(views: list[str]) -> tuple[str, ...]:
     ancestors: set[str] = set()
     for view in views:
         ancestors.update(REFRESH_GRAPH.ancestors(view))
+    if epa_build.MAINTAINED_VIEW in views:
+        # The staging maintainer reads these before that view refreshes.
+        ancestors.update(epa_build.SOURCE_RELATIONS)
     return tuple(sorted(ancestors - set(REFRESH_GRAPH.assets)))
+
+
+def _maintainer_order() -> dict[str, tuple[str, ...]]:
+    """The maintainer reads marts.play_epa, so that view refreshes first."""
+    return {epa_build.MAINTAINED_VIEW: (epa_build.REQUIRED_UPSTREAM_VIEW,)}
+
+
+def _expand_changed_for_maintainer(changed: list[str] | None) -> list[str] | None:
+    """Add the staging table to a changed-relation plan the maintainer depends on.
+
+    marts.player_game_epa's SQL reads only the staging table, so the SQL graph
+    alone does not see that a change to the maintainer's inputs (marts.play_epa
+    and its ancestors, or stats.play_stats) changes that table. The maintainer
+    runs before marts.player_game_epa whenever that view is planned, so the
+    staging table counts as changed too, and its SQL descendants are selected.
+    stats.play_stats is read by no matview and is not in the graph, so it is
+    accepted here and replaced by the staging table.
+    """
+    if changed is None:
+        return None
+    roots = list(dict.fromkeys(changed))
+    staging, maintained = epa_build.STAGING_TABLE, epa_build.MAINTAINED_VIEW
+    if maintained not in REFRESH_GRAPH.assets or staging not in REFRESH_GRAPH.ancestors(maintained):
+        return roots
+    upstream = epa_build.REQUIRED_UPSTREAM_VIEW
+    inputs = set(epa_build.SOURCE_RELATIONS) | {upstream}
+    if upstream in REFRESH_GRAPH.dependencies:
+        inputs |= REFRESH_GRAPH.ancestors(upstream)
+    if not inputs.intersection(roots):
+        return roots
+    expanded = [
+        root
+        for root in roots
+        if root in REFRESH_GRAPH.dependencies or root not in epa_build.SOURCE_RELATIONS
+    ]
+    if staging not in expanded:
+        expanded.append(staging)
+    logger.info(
+        "Changed %s feed the %s maintainer; planning %s's descendants as well",
+        sorted(inputs.intersection(roots)),
+        staging,
+        staging,
+    )
+    return expanded
+
+
+def _plan_refresh(views, changed, schema) -> RefreshPlan:
+    plan = REFRESH_GRAPH.plan(
+        views=views,
+        changed=_expand_changed_for_maintainer(changed),
+        schema=schema,
+        order_after=_maintainer_order(),
+    )
+    if changed is not None:
+        # Report the caller's roots, not the expansion.
+        plan = RefreshPlan(plan.views, tuple(dict.fromkeys(changed)))
+    return plan
+
+
+def _maintainer_blockers(view: str, unsuccessful: set[str]) -> set[str]:
+    if view == epa_build.MAINTAINED_VIEW and epa_build.REQUIRED_UPSTREAM_VIEW in unsuccessful:
+        return {epa_build.REQUIRED_UPSTREAM_VIEW}
+    return set()
+
+
+def _print_maintainer_dry_run() -> None:
+    from src.pipelines.config.years import get_current_season
+
+    print(
+        f"  -- maintain {epa_build.STAGING_TABLE} season {get_current_season()} in batches "
+        f"of {epa_build.DEFAULT_BATCH_SIZE} game(s) "
+        f"({epa_build.DEFAULT_BATCH_TIMEOUT_SECONDS}s per batch, "
+        f"{epa_build.DEFAULT_TOTAL_BUDGET_SECONDS}s total); "
+        "see python -m src.pipelines.player_game_epa_build --dry-run"
+    )
+
+
+def _maintain_player_game_epa_build(conn, cancel_event=None) -> bool:
+    """Bring the current season of the staging table up to date. True on success."""
+    from src.pipelines.config.years import get_current_season
+
+    season = get_current_season()
+    logger.info("Maintaining %s season %s...", epa_build.STAGING_TABLE, season)
+    try:
+        _call_on_worker(lambda: epa_build.maintain_season(conn, season, cancel_event=cancel_event))
+    except Exception as exc:  # noqa: BLE001 - reported as the view's failure
+        logger.error(
+            "  ✗ %s maintainer failed; not refreshing %s from partly maintained staging: %s",
+            epa_build.STAGING_TABLE,
+            epa_build.MAINTAINED_VIEW,
+            exc,
+        )
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not roll back after the maintainer failed")
+        return False
+    if cancel_event is not None and cancel_event.is_set():
+        logger.error(
+            "  ✗ Termination signal arrived as the %s maintainer finished; not refreshing %s",
+            epa_build.STAGING_TABLE,
+            epa_build.MAINTAINED_VIEW,
+        )
+        return False
+    return True
 
 
 def _apply_session_timeouts(
@@ -410,14 +519,25 @@ def refresh_marts(
     Explicit views are registry-validated and dependency-ordered. Other parents
     are assumed current, as with the existing targeted refresh contract.
     Changed relations must already be committed; their SQL descendants are
-    selected automatically. This does not execute ingestion or compute jobs.
+    selected automatically, and a change to the maintainer's inputs
+    (marts.play_epa, its ancestors such as core.plays, or stats.play_stats)
+    also selects marts.player_game_epa and its descendants (see
+    _expand_changed_for_maintainer). This does not execute ingestion jobs, and runs one
+    compute job: when marts.player_game_epa is in the plan, the bounded
+    current-season maintainer for analytics.player_game_epa_build
+    (src/pipelines/player_game_epa_build.py) runs immediately before it, after
+    marts.play_epa. It lives here because this is the one place that orders it
+    after marts.play_epa and before marts.player_game_epa for every caller (daily
+    load, backfill finalize, manual refresh). If marts.play_epa failed, or the
+    maintainer fails, marts.player_game_epa counts as failed and its descendants
+    are blocked.
     statement_timeout_seconds and lock_timeout_seconds bound this session
     and must be positive.
     """
     _require_positive_seconds("statement_timeout_seconds", statement_timeout_seconds)
     _require_positive_seconds("lock_timeout_seconds", lock_timeout_seconds)
     try:
-        plan = REFRESH_GRAPH.plan(views=views, changed=changed, schema=schema)
+        plan = _plan_refresh(views, changed, schema)
     except ValueError as exc:
         logger.error("Invalid refresh plan: %s", exc)
         return 1
@@ -447,6 +567,8 @@ def refresh_marts(
         for relation in _external_ancestors(views):
             print(f"  {_analyze_statement(relation)};")
         for view in views:
+            if view == epa_build.MAINTAINED_VIEW:
+                _print_maintainer_dry_run()
             refresh_view(view, conn=None, concurrently=concurrently, dry_run=True)
         return 0
 
@@ -503,8 +625,14 @@ def refresh_marts(
                     failures += remaining
                     break
                 blocked_by = REFRESH_GRAPH.ancestors(view).intersection(unsuccessful)
+                blocked_by |= _maintainer_blockers(view, unsuccessful)
                 if blocked_by:
                     logger.error("Blocked %s after upstream failure: %s", view, sorted(blocked_by))
+                    unsuccessful.add(view)
+                    failures += 1
+                elif view == epa_build.MAINTAINED_VIEW and not _maintain_player_game_epa_build(
+                    conn, cancel_event
+                ):
                     unsuccessful.add(view)
                     failures += 1
                 elif not refresh_view(view, conn, concurrently, dry_run):

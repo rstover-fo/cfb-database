@@ -72,10 +72,9 @@
 -- added to the VALUES list above.
 -- =============================================================================
 
--- Fail fast rather than run unbounded: a healthy build of this mart takes
--- minutes; if the plan degenerates, die at 30 minutes so the failure is
--- visible instead of a multi-hour hang (see migrations/021_prep_player_epa_build.sql).
-SET statement_timeout = '1800s';
+-- No SET statement in this file: mart releases reject file-level GUC changes and
+-- apply their own statement_timeout (scripts/mart_release.py). Release with
+-- deploys/mart-releases/player-game-epa-window.json.
 
 -- Prerequisite: the staging table this matview reads history from. DDL is
 -- intentionally duplicated from migrations/022_player_epa_staged_build.sql
@@ -138,6 +137,29 @@ WITH stat_type_roles (stat_type, play_category) AS (
         ('Reception',            'receiving'),
         ('Target',               'receiving')
 ),
+current_play_stats AS (
+    -- One display name per (game, athlete), computed in the same pass that reads
+    -- play_stats and BEFORE the role filter, so a name carried only on an
+    -- unmapped stat_type row still counts. MAX() picks one stable spelling.
+    -- PARTITION BY puts every NULL athlete_id of a game in one group, so the
+    -- CASE keeps those rows nameless instead of borrowing each other's names.
+    --
+    -- Do not turn this back into a separate GROUP BY joined to role_plays: the
+    -- planner estimates one row for role_plays and rereads the unindexed
+    -- aggregate in a nested loop, the likely cause of the 2700 s refresh timeouts.
+    SELECT
+        game_id,
+        play_id,
+        athlete_id,
+        team,
+        stat_type,
+        CASE
+            WHEN athlete_id IS NOT NULL
+                THEN MAX(athlete_name) OVER (PARTITION BY game_id, athlete_id)
+        END AS player_name
+    FROM stats.play_stats
+    WHERE season >= 2026            -- live arm: current season only (history horizon)
+),
 role_athletes AS (
     -- One row per (game, play, athlete, team, role), deduped BEFORE the EPA
     -- join. The multiple play_stats rows a single athlete gets for ONE role on
@@ -151,10 +173,10 @@ role_athletes AS (
         ps.play_id,
         ps.athlete_id,
         ps.team,
-        r.play_category
-    FROM stats.play_stats ps
+        r.play_category,
+        ps.player_name              -- fixed per (game, athlete): adds no rows
+    FROM current_play_stats ps
     JOIN stat_type_roles r ON r.stat_type = ps.stat_type
-    WHERE ps.season >= 2026         -- live arm: current season only (history horizon)
 ),
 role_plays AS (
     -- marts.play_epa is unique per play_id, so joining the pre-deduped
@@ -167,6 +189,7 @@ role_plays AS (
         pe.offense AS team,
         ra.athlete_id,
         ra.play_category,
+        ra.player_name,
         ra.play_id,
         pe.epa,
         pe.success,
@@ -179,24 +202,12 @@ role_plays AS (
     WHERE ra.team = pe.offense      -- credit only the offense (see header)
       AND NOT pe.is_garbage_time
       AND pe.season >= 2026         -- live arm: current season only (history horizon)
-),
-athlete_names AS (
-    -- One display name per (game, athlete). play_stats.athlete_name repeats
-    -- across a game; MAX() yields a single stable value and keeps this a strict
-    -- 1:1 join against role_plays so it can never fan out the play counts.
-    SELECT
-        game_id,
-        athlete_id,
-        MAX(athlete_name) AS player_name
-    FROM stats.play_stats
-    WHERE season >= 2026            -- live arm: current season only
-    GROUP BY game_id, athlete_id
 )
 SELECT
     rp.game_id,
     rp.season,
     rp.team,
-    MAX(an.player_name) AS player_name,
+    MAX(rp.player_name) AS player_name,
     rp.athlete_id,
     rp.play_category,
     COUNT(*) AS plays,
@@ -206,9 +217,6 @@ SELECT
     SUM(rp.explosive) AS explosive_plays,
     SUM(rp.yards_gained) AS total_yards
 FROM role_plays rp
-LEFT JOIN athlete_names an
-    ON an.game_id = rp.game_id
-   AND an.athlete_id = rp.athlete_id
 GROUP BY rp.game_id, rp.season, rp.team, rp.athlete_id, rp.play_category
 HAVING COUNT(*) >= 3   -- Minimum 3 plays per player/game/category
 ) AS live_current_season;
@@ -220,12 +228,14 @@ CREATE INDEX ON marts.player_game_epa (player_name, season);
 CREATE INDEX ON marts.player_game_epa (team, season);
 CREATE INDEX ON marts.player_game_epa (total_epa DESC);
 
--- Empty-guard: stats.play_stats (gate table, ~2014+) backs this mart. If it is
--- absent/empty the mart materializes to zero rows; fail loudly at deploy time
--- rather than silently serving an empty player-EPA surface downstream.
+-- Empty-guard: stats.play_stats (gate table, ~2014+) backs this mart. If it has
+-- rows and the mart does not, fail loudly at deploy time rather than silently
+-- serving an empty player-EPA surface downstream. An empty play_stats (a
+-- disposable fixture used to rehearse the release) builds an empty mart.
 DO $$
 BEGIN
-    IF (SELECT count(*) FROM marts.player_game_epa) = 0 THEN
+    IF NOT EXISTS (SELECT 1 FROM marts.player_game_epa)
+       AND EXISTS (SELECT 1 FROM stats.play_stats) THEN
         RAISE EXCEPTION 'marts.player_game_epa is empty: run migrations/022_player_epa_staged_build.sql to populate the analytics.player_game_epa_build history table (and backfill stats.play_stats first if it is empty), then refresh this mart. If both are populated, the stat_type/team assumptions in this file no longer match the live table (see header comment).';
     END IF;
 END $$;

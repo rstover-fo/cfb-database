@@ -356,6 +356,42 @@ def test_omitted_metadata_rolls_back(warehouse_db, tmp_path, metadata):
     assert consumer_read(conn) == [(1, 7)]
 
 
+def test_real_player_game_epa_release_matches_the_managed_build(warehouse_db):
+    """The release, the forward migration and the old grants must all agree."""
+    from scripts.mart_release import execute_release, load_release, plan_release
+
+    conn, _ = warehouse_db
+    managed = load_manifest(ROOT / "src/schemas/warehouse-manifest.json", ROOT)
+    views = """
+        SELECT c.relname, pg_get_viewdef(c.oid), pg_get_userbyid(c.relowner),
+               (SELECT array_agg(a::text ORDER BY a::text) FROM unnest(c.relacl) a),
+               (SELECT array_agg(pg_get_indexdef(i.indexrelid)
+                                 ORDER BY pg_get_indexdef(i.indexrelid))
+                  FROM pg_index i WHERE i.indrelid = c.oid),
+               c.relispopulated
+        FROM pg_class c
+        WHERE c.oid IN ('marts.player_game_epa'::regclass, 'marts.player_season_epa'::regclass)
+        ORDER BY 1
+    """
+    apply_manifest(conn, managed, mode="bootstrap", target="warehouse.f19.073")
+    before = query(conn, views)
+
+    # Release first, from the state production is in, so the engine checks the
+    # real old-to-new contract transition.
+    release = load_release(ROOT / "deploys/mart-releases/player-game-epa-window.json", ROOT)
+    plan = plan_release(conn, release)
+    assert plan.valid, plan
+    assert execute_release(conn, release).valid
+    released = query(conn, views)
+    # Owner, grants, indexes and population survive; only the game view's text changes.
+    assert [row[2:] for row in released] == [row[2:] for row in before]
+    assert released[0][1] != before[0][1]
+    assert released[1][1] == before[1][1]
+
+    apply_manifest(conn, managed, mode="upgrade")
+    assert query(conn, views) == released
+
+
 def test_real_trajectory_release_preserves_invoker_contract(warehouse_db):
     from scripts.mart_release import execute_release, load_release, plan_release
 

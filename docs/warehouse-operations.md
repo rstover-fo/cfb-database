@@ -175,6 +175,46 @@ ALTER ROLE postgres SET client_connection_check_interval = '10s';
 The operator applies that setting on the database. This repository does not
 apply it, and it has not been applied.
 
+## Player game EPA refresh plan
+
+`REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa` ran past the
+2700-second limit, most likely because of its query plan. The live
+current-season arm joined a per-game athlete-name aggregate, which has no index,
+and Postgres estimated a single row on the other side. It chose a nested loop
+that rereads the aggregate for each row. A plain `EXPLAIN` against production on
+2026-12-31 showed this plan. Run times under the fixes below have not been
+measured.
+
+Two changes address it:
+
+- **Stopgap.** `scripts/refresh_marts.py` runs `SET LOCAL enable_nestloop = off`
+  in the transaction that refreshes this one view (`REFRESH_PLANNER_SETTINGS`).
+  The commit or rollback reverts it, so other views plan as before. It applies
+  as soon as the script change is on the branch the job runs. It does not cover
+  `marts.refresh_all()` or a hand-typed `REFRESH`.
+- **Rewrite.** `011_player_game_epa.sql` computes the athlete name with a window
+  function in its first scan of `stats.play_stats`, so there is no join to plan
+  badly. Columns, types and grain are unchanged. It takes effect only when the
+  mart release `deploys/mart-releases/player-game-epa-window.json` is applied.
+
+To release the rewrite, run the `Deploy Schema` workflow with `action: apply`
+and `mart_release: deploys/mart-releases/player-game-epa-window.json`, first
+with `plan: true` and then with `plan: false`. Leave `files` and `refresh` empty.
+The release rebuilds `marts.player_game_epa` and `marts.player_season_epa` in
+one transaction, so readers of both block until it commits. It is bounded by a
+15-minute statement timeout and a 10-second lock timeout, so run it when no
+load or refresh is running. It does not analyze the new views; the next mart
+refresh does.
+
+The [catalog drift check](#catalog-drift-check) reproduces the released
+definitions from `migrations/074_player_game_epa_window.sql`, which is listed in
+`warehouse-manifest.json` only. Do not add it to `production-manifest.json`.
+From the moment that file is on `main` until the release is applied, the drift
+check reports `marts.player_game_epa` as drift.
+
+Remove the stopgap after a released refresh has been measured with nested loops
+on.
+
 ## Workflow refresh dependencies (F10)
 
 The daily workflow runs load/compute, calls the reusable flat-file workflow,

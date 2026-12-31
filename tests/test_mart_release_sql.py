@@ -375,18 +375,21 @@ def test_real_player_game_epa_release_matches_the_managed_build(warehouse_db):
     """
     apply_manifest(conn, managed, mode="bootstrap", target="warehouse.f19.073")
     before = query(conn, views)
-    apply_manifest(conn, managed, mode="upgrade")
-    built = query(conn, views)
-    # Owner, grants, indexes and population survive; only the game view's text changes.
-    assert [row[2:] for row in built] == [row[2:] for row in before]
-    assert built[0][1] != before[0][1]
-    assert built[1][1] == before[1][1]
 
+    # Release first, from the state production is in, so the engine checks the
+    # real old-to-new contract transition.
     release = load_release(ROOT / "deploys/mart-releases/player-game-epa-window.json", ROOT)
     plan = plan_release(conn, release)
     assert plan.valid, plan
     assert execute_release(conn, release).valid
-    assert query(conn, views) == built
+    released = query(conn, views)
+    # Owner, grants, indexes and population survive; only the game view's text changes.
+    assert [row[2:] for row in released] == [row[2:] for row in before]
+    assert released[0][1] != before[0][1]
+    assert released[1][1] == before[1][1]
+
+    apply_manifest(conn, managed, mode="upgrade")
+    assert query(conn, views) == released
 
 
 def test_real_trajectory_release_preserves_invoker_contract(warehouse_db):

@@ -1,4 +1,7 @@
 name: Daily Season Load
+# The runs API does not return dispatch inputs, so scripts/daily_load_guard.py
+# reads the title to tell a daily load from an explicit-season backfill.
+run-name: ${{ inputs.season && format('Daily Season Load (season {0})', inputs.season) || 'Daily Season Load' }}
 
 # Loads the current season from the CFBD API, refreshes marts, and verifies
 # the load. Runs year-round: portal windows (Jan/Apr), signing days (Dec/Feb),
@@ -20,6 +23,8 @@ name: Daily Season Load
 # by the per-game /plays/stats fan-out (audit F2).
 
 on:
+  # The cron is the fallback: infra/scheduler/ dispatches this workflow on time,
+  # and the guard job skips the cron run's load when that dispatch covered it.
   schedule:
     - cron: "23 9 * * *" # 09:23 UTC ~ 5:23 AM ET, after all games (incl. Hawaii) complete; off-:00 minute to dodge GitHub's busiest scheduler slots
   workflow_dispatch:
@@ -48,8 +53,37 @@ env:
   SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
 
 jobs:
+  # No job-level `if` here: a skipped guard would also skip the jobs behind
+  # `load` on dispatched runs, through their implicit success() check.
+  guard:
+    name: Check for an earlier dispatched load
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      # Both steps fail open: no output means the load runs. A rerun
+      # (run_attempt > 1) never skips.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'schedule' && github.run_attempt == '1'
+        continue-on-error: true
+        timeout-minutes: 2
+      - name: Check for an earlier dispatched load
+        id: check
+        if: github.event_name == 'schedule' && github.run_attempt == '1'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/daily_load_guard.py
+
   load:
     name: Load season and refresh marts
+    needs: guard
+    if: ${{ !cancelled() && needs.guard.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:

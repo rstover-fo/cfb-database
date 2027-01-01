@@ -76,7 +76,7 @@ def test_daily_verification_waits_for_load_and_flat_files() -> None:
         "uses": "./.github/workflows/flat-files.yml",
         "secrets": {"SUPABASE_DB_URL": "${{ secrets.SUPABASE_DB_URL }}"},
     }
-    assert "needs" not in workflow["jobs"]["load"]
+    assert workflow["jobs"]["load"]["needs"] == "guard"
     assert workflow["jobs"]["verify"]["needs"] == "flat_files"
     assert workflow["jobs"]["recaps"]["needs"] == "verify"
     assert _step(workflow, "verify", "Verify load")["env"] == {

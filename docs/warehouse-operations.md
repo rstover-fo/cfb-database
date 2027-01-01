@@ -233,6 +233,21 @@ do not acquire these workflow dependencies automatically. See the
 [F10 plan](plans/2026-09-08-f10-workflow-dependencies.md) for scope and verification
 limits; historical schedule descriptions later in this document predate F10.
 
+## Daily load trigger and fallback
+
+The [external scheduler](../infra/scheduler/README.md) dispatches
+`daily-load.yml` at 09:23 UTC once it has been activated. The workflow's own
+cron at the same time is the fallback: its `guard` job skips `load`, and the
+jobs behind it, when a dispatched daily load since 09:00 UTC has succeeded or is
+still active. A guard error means the load runs. The scheduler README covers
+activation, token rotation, turning it off and the fallback cases.
+
+The live scoreboard's games-today guard also looks back 10 hours, so a game that
+runs past UTC midnight is still polled. A change in game status alone now writes
+a new snapshot. Delayed and cancelled games are still not recorded, changes only
+in spread or win probability are still deduplicated away, and a game running more
+than 10 hours after kickoff can still drop out after midnight.
+
 ## Receipt-backed freshness (prepared)
 
 Migration 069 adds `public.get_asset_freshness()` for the two controlled house

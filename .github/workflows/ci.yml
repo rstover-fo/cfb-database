@@ -22,6 +22,7 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: python scripts/check_agent_setup.py
+      - run: node --test infra/scheduler/worker.test.mjs
 
   test:
     name: Tests

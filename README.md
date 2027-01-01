@@ -62,6 +62,11 @@ A GitHub Actions workflow (`.github/workflows/daily-load.yml`) runs every day at
 09:23 UTC from `main`: it loads the current season, refreshes all marts, and runs
 `scripts/verify_load.py`. Failures open/update a rolling GitHub issue.
 
+GitHub's cron can run hours late, so an [external scheduler](infra/scheduler/README.md)
+is there to dispatch the same workflow at 09:23 UTC once it is activated. The
+GitHub cron stays as the fallback and skips its load when a dispatched run
+already covered the day.
+
 Required repo secrets:
 
 | Secret | Value |

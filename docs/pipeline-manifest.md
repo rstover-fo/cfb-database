@@ -395,8 +395,8 @@ see `deploys/p32-backfill-manifests.md` for the exact deploy sequence
 (probe -> three backfill manifests -> apply migration+view). The field-shape
 probe script that gated the sequence was removed once it completed.
 
-**Per-game selection (rows 17 and 47):** games that answer 400, 404 or an empty
-200 are recorded in `meta.fanout_misses` and retried on the schedule in
+**Per-game selection (rows 17 and 47):** games that answer with nothing are recorded in `meta.fanout_misses`
+(play_stats: 400 or an empty 200; win_probability: 400, 404 or an empty 200) and retried on the schedule in
 `src/pipelines/utils/game_fanout.py`. The unattended daily load also skips
 already-loaded `/plays/stats` games outside a 7-day window and a 1/28 monthly
 correction sweep. See `docs/warehouse-operations.md`, "Per-game skip".

@@ -1,6 +1,8 @@
 """Unit tests for verify_load's pure grading helpers (no DB, no API)."""
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
+
+import pytest
 
 from scripts.verify_load import (
     FAIL,
@@ -1067,6 +1069,7 @@ def test_verify_includes_receipt_check_after_legacy_check(monkeypatch):
         "check_game_counts",
         "check_completed_have_team_stats",
         "check_completed_have_plays",
+        "check_season_finality",
         "check_fitted_coverage",
         "check_backtest_freshness",
         "check_freshness",
@@ -1121,3 +1124,229 @@ def test_receipt_unversioned_inputs_prevent_pass_even_if_closure_claim_disagrees
     output = capsys.readouterr().out
     assert "[PASS]" not in output
     assert "upstream closure unverified" in output
+
+
+class _ScheduleCursor:
+    """Cursor stub serving one season's core.games rows."""
+
+    def __init__(self, rows, error=None):
+        self.rows = rows
+        self.error = error
+        self.queries = []
+        self.description = [(name,) for name in rows[0]] if rows else []
+
+    def execute(self, sql, params=None):
+        self.queries.append(sql)
+        if self.error and "core.games" in sql:
+            raise self.error
+
+    def fetchall(self):
+        return [tuple(row.values()) for row in self.rows]
+
+
+def _schedule_game(game_id, season=2026, **changes):
+    return {
+        "game_id": game_id,
+        "season": season,
+        "season_type": "regular",
+        "start_date": datetime(season, 10, 3, 18, tzinfo=UTC),
+        "completed": True,
+        "home_id": game_id * 2,
+        "home_team": f"Home {game_id}",
+        "home_points": 24,
+        "away_id": game_id * 2 + 1,
+        "away_team": f"Away {game_id}",
+        "away_points": 17,
+    } | changes
+
+
+def _schedule(*extra, season=2026):
+    """A season that is final on its own, plus the rows under test."""
+    rows = [_schedule_game(i, season) for i in range(1, 100)]
+    rows.append(_schedule_game(100, season, season_type="postseason"))
+    return rows + list(extra)
+
+
+def _unscored(game_id, season=2026, **changes):
+    return _schedule_game(game_id, season, home_points=None, away_points=None, **changes)
+
+
+def _finality(rows, now, capsys, season=2026):
+    from scripts.verify_load import Report, check_season_finality
+
+    cur = _ScheduleCursor(rows)
+    report = Report()
+    check_season_finality(cur, season, report, now=now)
+    output = capsys.readouterr().out
+    return output.split("]")[0].lstrip("["), output, cur
+
+
+JAN_1 = datetime(2027, 1, 1, 12, tzinfo=UTC)
+
+
+class TestCheckSeasonFinality:
+    def test_not_checked_before_january(self, capsys):
+        status, output, cur = _finality(
+            _schedule(_unscored(500)), datetime(2026, 12, 31, 23, 59, tzinfo=UTC), capsys
+        )
+
+        assert status == PASS
+        assert "not checked until 2027-01-01" in output
+        assert cur.queries == []
+
+    def test_completed_game_without_score_warns_and_names_it(self, capsys):
+        status, output, _ = _finality(_schedule(_unscored(500)), JAN_1, capsys)
+
+        assert status == WARN
+        assert "500 Away 500 at Home 500 2026-10-03 18:00Z: completed without a score" in output
+
+    def test_past_incomplete_and_undated_games_warn(self, capsys):
+        rows = _schedule(_schedule_game(500, completed=False), _schedule_game(501, start_date=None))
+
+        status, output, _ = _finality(rows, JAN_1, capsys)
+
+        assert status == WARN
+        assert "500 Away 500 at Home 500 2026-10-03 18:00Z: not marked completed" in output
+        assert "501 Away 501 at Home 501 (no date): no kickoff date" in output
+
+    @pytest.mark.parametrize(
+        "game",
+        [
+            _unscored(500, completed=False, start_date=datetime(2027, 1, 12, tzinfo=UTC)),
+            _unscored(500, start_date=JAN_1 - timedelta(hours=47)),
+        ],
+        ids=["future_bowl", "inside_result_grace"],
+    )
+    def test_games_still_waiting_pass(self, game, capsys):
+        status, output, _ = _finality(_schedule(game), JAN_1, capsys)
+
+        assert status == PASS
+        assert "1 game(s) still to be played or awaiting results" in output
+
+    def test_result_older_than_grace_warns(self, capsys):
+        game = _unscored(500, start_date=JAN_1 - timedelta(hours=49))
+
+        assert _finality(_schedule(game), JAN_1, capsys)[0] == WARN
+
+    @pytest.mark.parametrize(
+        "start_date",
+        [
+            datetime(2026, 10, 3, 13, tzinfo=timezone(timedelta(hours=-5))),
+            datetime(2026, 10, 3, 18),
+        ],
+        ids=["non_utc_offset", "naive_is_utc"],
+    )
+    def test_kickoff_is_reported_in_utc(self, start_date, capsys):
+        game = _unscored(500, start_date=start_date)
+
+        status, output, _ = _finality(_schedule(game), JAN_1, capsys)
+
+        assert status == WARN
+        assert "500 Away 500 at Home 500 2026-10-03 18:00Z: completed without a score" in output
+
+    @pytest.mark.parametrize("hours_ago,expected", [(47, PASS), (49, WARN)])
+    @pytest.mark.parametrize("naive", [False, True], ids=["non_utc_offset", "naive_is_utc"])
+    def test_grace_compares_instants_not_wall_clocks(self, naive, hours_ago, expected, capsys):
+        kickoff = JAN_1 - timedelta(hours=hours_ago)
+        if naive:
+            # A naive ``now`` is read as UTC too.
+            kickoff, now = kickoff.replace(tzinfo=None), JAN_1.replace(tzinfo=None)
+        else:
+            kickoff, now = kickoff.astimezone(timezone(timedelta(hours=-5))), JAN_1
+        game = _unscored(500, start_date=kickoff)
+
+        assert _finality(_schedule(game), now, capsys)[0] == expected
+
+    def test_waiting_games_are_counted_apart_from_listed_blockers(self, capsys):
+        bowl = _unscored(501, completed=False, start_date=datetime(2027, 1, 12, tzinfo=UTC))
+
+        status, output, _ = _finality(_schedule(_unscored(500), bowl), JAN_1, capsys)
+
+        assert status == WARN
+        assert "1 of these only waiting, not listed; 500 Away 500" in output
+        assert "501 Away 501" not in output
+
+    def test_unknown_season_type_is_not_waiting(self, capsys):
+        game = _schedule_game(
+            500,
+            season_type="preseason",
+            completed=False,
+            start_date=datetime(2027, 1, 12, tzinfo=UTC),
+        )
+
+        status, output, _ = _finality(_schedule(game), JAN_1, capsys)
+
+        assert status == WARN
+        assert "unknown season type" in output
+
+    def test_schedule_without_postseason_warns(self, capsys):
+        rows = [_schedule_game(i) for i in range(1, 101)]
+
+        status, output, _ = _finality(rows, JAN_1, capsys)
+
+        assert status == WARN
+        assert "schedule has no postseason games" in output
+
+    @pytest.mark.parametrize(
+        "now,expected",
+        [
+            (datetime(2027, 2, 1, tzinfo=UTC), WARN),
+            (datetime(2027, 2, 7, 23, 59, tzinfo=UTC), WARN),
+            (datetime(2027, 2, 8, tzinfo=UTC), FAIL),
+        ],
+    )
+    def test_blocker_fails_a_week_after_the_close_date(self, now, expected, capsys):
+        assert _finality(_schedule(_unscored(500)), now, capsys)[0] == expected
+
+    def test_after_the_deadline_a_final_season_passes(self, capsys):
+        status, output, _ = _finality(_schedule(), datetime(2027, 2, 8, tzinfo=UTC), capsys)
+
+        assert status == PASS
+        assert "all canonical games are resolved" in output
+
+    def test_after_the_deadline_any_open_schedule_fails(self, capsys):
+        rows = [_schedule_game(i) for i in range(1, 101)]
+
+        assert _finality(rows, datetime(2027, 2, 8, tzinfo=UTC), capsys)[0] == FAIL
+
+    @pytest.mark.parametrize(
+        "now,expected",
+        [
+            (datetime(2021, 5, 30, tzinfo=UTC), PASS),
+            (datetime(2021, 5, 31, tzinfo=UTC), WARN),
+            (datetime(2021, 7, 8, tzinfo=UTC), FAIL),
+        ],
+    )
+    def test_2020_follows_its_july_close_date(self, now, expected, capsys):
+        rows = _schedule(_unscored(500, 2020), season=2020)
+
+        assert _finality(rows, now, capsys, season=2020)[0] == expected
+
+    def test_reviewed_superseded_original_does_not_block(self, capsys):
+        teams = {"home_team": "Concord", "away_team": "Ferrum"}
+        rows = _schedule(_unscored(401908999, **teams), _schedule_game(401907595, **teams))
+
+        assert _finality(rows, datetime(2027, 2, 8, tzinfo=UTC), capsys)[0] == PASS
+
+    def test_detail_is_capped(self, capsys):
+        rows = _schedule(*(_unscored(game_id) for game_id in range(500, 523)))
+
+        output = _finality(rows, JAN_1, capsys)[1]
+
+        assert "(+3 more)" in output
+        assert "519 Away 519" in output
+        assert "520 Away 520" not in output
+
+    def test_query_error_warns_and_rolls_back(self, capsys):
+        from scripts.verify_load import Report, check_season_finality
+
+        cur = _ScheduleCursor([], error=RuntimeError("statement timeout"))
+        report = Report()
+
+        check_season_finality(cur, 2026, report, now=JAN_1)
+
+        assert report.failures == 0
+        assert "[WARN] season_finality: check could not run: statement timeout" in (
+            capsys.readouterr().out
+        )
+        assert cur.queries[-1] == "ROLLBACK TO SAVEPOINT season_finality"

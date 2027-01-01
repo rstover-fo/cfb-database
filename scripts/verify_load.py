@@ -33,6 +33,9 @@ Checks:
        -- FAILs naming the column so its maintained consumers can be reviewed;
        a query failure (e.g. the table doesn't exist yet) WARNs instead of
        crashing the run
+    11. the season can still become final: from a month before its close date
+       (January 1 for a February 1 close) WARNs on games that would block it;
+       FAILs if it is still not final a week after the close date (February 8)
 
 Pre-season semantics: with no completed games, checks 3-4 pass vacuously and
 check 2 is the meaningful one (schedules publish in July, so core.games must
@@ -43,6 +46,7 @@ import argparse
 import logging
 import math
 import sys
+from datetime import datetime, timedelta
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -175,10 +179,98 @@ def check_completed_have_plays(cur, season: int, report: Report) -> None:
     )
 
 
+FINALITY_WARN_LEAD = timedelta(days=31)  # January 1 for a February 1 close date
+FINALITY_FAIL_AFTER = timedelta(days=7)  # February 8
+FINALITY_RESULT_GRACE = timedelta(hours=48)  # same grace as the missing-scores test
+FINALITY_SAMPLE_SIZE = 20
+
+
+def check_season_finality(cur, season: int, report: Report, now: datetime | None = None) -> None:
+    """Warn before, and fail after, a season misses its close date.
+
+    A season that never becomes final fails nothing by itself: immutable sources
+    are re-fetched forever and model refits stay blocked. Before the close date
+    this asks the loader's own classifier what would still block the season on
+    that date. Games not yet played, or inside the result grace, are only
+    waiting. Query errors WARN so this check cannot crash the daily run.
+    """
+    from src.pipelines.season_lifecycle import (
+        _as_utc,
+        classify_season,
+        fetch_season_games,
+        season_close_floor,
+        unresolved_reason,
+    )
+
+    now = _as_utc(now)  # None means the current time
+    floor = season_close_floor(season)
+    warn_from = floor - FINALITY_WARN_LEAD
+    if now < warn_from:
+        report.record(
+            PASS, "season_finality", f"season={season}: not checked until {warn_from.date()}"
+        )
+        return
+
+    use_savepoint = not getattr(getattr(cur, "connection", None), "autocommit", False)
+    if use_savepoint:
+        _safe_execute(cur, "SAVEPOINT season_finality")
+    try:
+        rows = fetch_season_games(cur, season)
+        as_of = max(now, floor)
+        lifecycle = classify_season(rows, season, as_of=as_of)
+        rows_by_id = {row["game_id"]: row for row in rows}
+        unresolved = [
+            (rows_by_id[game_id], unresolved_reason(rows_by_id[game_id], as_of))
+            for game_id in lifecycle.unresolved_game_ids
+        ]
+    except Exception as exc:  # noqa: BLE001 - this check must never crash the run
+        if use_savepoint:
+            _safe_execute(cur, "ROLLBACK TO SAVEPOINT season_finality")
+        report.record(WARN, "season_finality", f"check could not run: {exc}")
+        return
+    if use_savepoint:
+        _safe_execute(cur, "RELEASE SAVEPOINT season_finality")
+
+    if lifecycle.is_final:
+        report.record(PASS, "season_finality", f"season={season}: {lifecycle.reason}")
+        return
+
+    waiting_reasons = {"not marked completed", "completed without a score"}
+    blockers, waiting = [], []
+    for row, reason in unresolved:
+        recent = (
+            reason in waiting_reasons and _as_utc(row["start_date"]) > now - FINALITY_RESULT_GRACE
+        )
+        (waiting if recent else blockers).append((row, reason))
+
+    overdue = now >= floor + FINALITY_FAIL_AFTER
+    # A schedule-level problem (no postseason, unmatched replacement) names no
+    # game, so "only waiting" requires at least one waiting game.
+    if not overdue and waiting and not blockers:
+        report.record(
+            PASS,
+            "season_finality",
+            f"season={season}: {len(waiting)} game(s) still to be played or awaiting results",
+        )
+        return
+
+    listed = unresolved if overdue else blockers
+    details = [f"season={season}: {lifecycle.reason}"]
+    if waiting and not overdue:
+        details.append(f"{len(waiting)} of these only waiting, not listed")
+    for row, reason in listed[:FINALITY_SAMPLE_SIZE]:
+        start = row["start_date"]
+        kickoff = f"{_as_utc(start):%Y-%m-%d %H:%M}Z" if start else "(no date)"
+        details.append(
+            f"{row['game_id']} {row['away_team']} at {row['home_team']} {kickoff}: {reason}"
+        )
+    if len(listed) > FINALITY_SAMPLE_SIZE:
+        details.append(f"(+{len(listed) - FINALITY_SAMPLE_SIZE} more)")
+    report.record(FAIL if overdue else WARN, "season_finality", "; ".join(details))
+
+
 def _current_in_season() -> bool:
     """Wrapper around is_in_season(now); a thin seam tests can monkeypatch."""
-    from datetime import datetime
-
     return is_in_season(datetime.now().month)
 
 
@@ -899,6 +991,7 @@ def verify(season: int, strict: bool) -> int:
             check_game_counts(cur, season, report)
             check_completed_have_team_stats(cur, season, report)
             check_completed_have_plays(cur, season, report)
+            check_season_finality(cur, season, report)
             check_fitted_coverage(cur, report)
             check_backtest_freshness(cur, report)
             check_freshness(cur, in_season, strict, report)

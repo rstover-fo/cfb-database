@@ -22,6 +22,9 @@ MIGRATIONS = [
     ROOT / "src/schemas/migrations/067_cfbd_transport_admission.sql",
     ROOT / "src/schemas/migrations/068_asset_publication_receipts.sql",
 ]
+# Restates the reviewed game lists inside the Elo functions. Re-apply it after
+# any migration that redefines them (068, 071).
+EXCLUSIONS_MIGRATION = ROOT / "src/schemas/migrations/075_reviewed_game_exclusions.sql"
 EXCLUDED_GAME_IDS = sorted(set(CANCELLED_GAME_IDS) | set(SUPERSEDED_GAME_REPLACEMENTS))
 
 SETUP = """
@@ -168,6 +171,8 @@ def publication_db(request):
     query(conn, HOUSE_ELO_OBJECTS)
     query(conn, MIGRATIONS[2].read_text())
     query(conn, MIGRATIONS[2].read_text())
+    query(conn, EXCLUSIONS_MIGRATION.read_text())
+    query(conn, EXCLUSIONS_MIGRATION.read_text())
     return conn, target
 
 

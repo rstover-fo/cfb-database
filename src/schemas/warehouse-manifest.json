@@ -85,6 +85,11 @@
       "id": "warehouse.api.085",
       "path": "src/schemas/migrations/085_cfp_bracket_api.sql",
       "kind": "immutable"
+    },
+    {
+      "id": "warehouse.f14.075",
+      "path": "src/schemas/migrations/075_reviewed_game_exclusions.sql",
+      "kind": "immutable"
     }
   ]
 }

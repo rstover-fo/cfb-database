@@ -375,14 +375,14 @@ def _download_and_validate(source: str, season: int, expected_sha256: str) -> Ar
         file_name=os.path.basename(fetched.source_url),
     )
     if source == "sdv_ratings_weekly":
-        raw_count = sdv_ratings_publication._raw_row_count(fetched.content)
+        expected_count = sdv_ratings_publication._raw_row_count(fetched.content)
     else:
-        raw_count = publication._raw_row_count(fetched.content, asset, season)
+        expected_count = publication._expected_row_count(fetched.content, asset, season)
     rows = list(resolve_parser(spec.parser)(fetched.content, context))
     if source == "sdv_ratings_weekly":
-        sdv_ratings_publication._validate_parsed_rows(rows, raw_count, season)
+        sdv_ratings_publication._validate_parsed_rows(rows, expected_count, season)
     else:
-        publication._validate_parsed_rows(rows, raw_count, asset, season)
+        publication._validate_parsed_rows(rows, expected_count, asset, season)
     return _artifact(source, season, fetched, computed_sha256, rows)
 
 

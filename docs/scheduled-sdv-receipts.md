@@ -36,6 +36,21 @@ new column is logged by name and fails publication until it has been reviewed.
 `ratings_engine` labels the upstream model build and is not stored, so a
 publication does not show when the provider changes its model.
 
+The game crosswalk excludes one reviewed shape: an ESPN+Fox game with no Yahoo
+match. `yahoo_date` is part of the `ref.game_id_xwalk` primary key, so these
+rows cannot be stored. A row qualifies only when all three Yahoo columns are
+null, `matchup_key`, both team names, and the ESPN and Fox IDs and dates are
+present and not blank, and `matched_sources` is `espn+fox`. At most 10 rows may
+qualify. Any other row with a null `matchup_key` or `yahoo_date`, an eleventh
+qualifying row, or any other difference between the expected and parsed row
+counts fails publication. The `source_rows` value in a game-crosswalk receipt
+counts publishable rows, not raw rows: the 2025 file reviewed on 2026-12-31 has
+1,691 raw rows with 2 reported without a Yahoo match, which leaves 1,689. A
+WARNING log line records the difference, naming each excluded `matchup_key` and
+`espn_game_id`. A failed or deferred publication also logs its source, status,
+error type, database error code, and sanitized reason; raw driver messages and
+connection strings are never logged.
+
 Ratings use their in-file season. Registered crosswalk files have no season
 column, so scheduled receipts use the reviewed registered filename as their
 season basis. Publishing complete 2025 crosswalks does not satisfy freshness

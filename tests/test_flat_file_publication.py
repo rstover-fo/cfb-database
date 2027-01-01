@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import uuid
 from dataclasses import replace
 from datetime import UTC, date, datetime
 
+import psycopg2
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -19,7 +21,8 @@ from src.pipelines.config.source_publication_assets import (
     SDV_TEAM_XWALK_PUBLICATION,
     SOURCE_PUBLICATION_ASSETS,
 )
-from src.pipelines.sources.flat_files import REGISTRY
+from src.pipelines.sources.flat_files import REGISTRY, ParseContext
+from src.pipelines.sources.flatfile_parsers.sportsdataverse import parse_game_xwalk
 from src.pipelines.utils import flat_file_publication as publication
 from src.pipelines.utils.file_fetcher import FetchedFile
 
@@ -399,7 +402,7 @@ def test_success_lifecycle_stages_evidence_and_cleans_up(
         "fetch_file",
         lambda target: FetchedFile(content=raw, sha256=sha, source_url=source_url),
     )
-    monkeypatch.setattr(publication, "_raw_row_count", lambda raw, asset, season: 1)
+    monkeypatch.setattr(publication, "_expected_row_count", lambda raw, asset, season: 1)
     monkeypatch.setattr(publication, "resolve_parser", lambda ref: lambda raw, ctx: [row])
 
     def stage(dsn, spec, asset, raw, ctx, run_id, count, artifact_origin, season_basis):
@@ -496,3 +499,263 @@ def test_failure_after_start_records_failed_generation(monkeypatch, tmp_path):
     assert result["status"] == "failed"
     assert "SHA-256" in result["error"]
     assert failures == ["failed"]
+
+
+RAW_GAME_SCHEMA = pa.schema(
+    [
+        (column, pa.int64() if column == "espn_game_id" else pa.large_string())
+        for column in (
+            "matchup_key",
+            "espn_game_id",
+            "fox_game_id",
+            "yahoo_game_id",
+            "yahoo_global_game_id",
+            "home_team",
+            "away_team",
+            "espn_date",
+            "fox_date",
+            "yahoo_date",
+            "matched_sources",
+        )
+    ]
+)
+
+
+def raw_game_row(index, **overrides):
+    row = {
+        "matchup_key": f"away {index}|home {index}",
+        "espn_game_id": 401000000 + index,
+        "fox_game_id": f"fox-{index}",
+        "yahoo_game_id": f"ncaaf.g.{index}",
+        "yahoo_global_game_id": f"ncaaf.global.{index}",
+        "home_team": f"Home {index}",
+        "away_team": f"Away {index}",
+        "espn_date": "2025-09-06",
+        "fox_date": "2025-09-06",
+        "yahoo_date": "2025-09-06",
+        "matched_sources": "espn+fox+yahoo",
+    }
+    row.update(overrides)
+    return row
+
+
+def no_yahoo_row(index, **overrides):
+    row = raw_game_row(
+        index,
+        yahoo_date=None,
+        yahoo_game_id=None,
+        yahoo_global_game_id=None,
+        matched_sources="espn+fox",
+    )
+    row.update(overrides)
+    return row
+
+
+def game_parquet(rows):
+    buffer = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist(rows, schema=RAW_GAME_SCHEMA), buffer)
+    return buffer.getvalue()
+
+
+def live_shaped_game_parquet():
+    """1,691 rows, two of them ESPN+Fox only, like the reviewed 2025 file."""
+    return game_parquet(
+        [raw_game_row(index) for index in range(1689)]
+        + [no_yahoo_row(index) for index in (1689, 1690)]
+    )
+
+
+def parse_game(raw):
+    context = ParseContext(source="sdv_game_xwalk", snapshot_date=date.today(), season=2025)
+    return list(parse_game_xwalk(raw, context))
+
+
+def expected_game_rows(raw):
+    return publication._expected_row_count(raw, SDV_GAME_XWALK_PUBLICATION, 2025)
+
+
+def publisher_warnings(caplog):
+    return [
+        record
+        for record in caplog.records
+        if record.name == publication.logger.name and record.levelno == logging.WARNING
+    ]
+
+
+def test_live_shaped_game_file_excludes_reviewed_rows_and_names_them(caplog):
+    raw = live_shaped_game_parquet()
+    expected = expected_game_rows(raw)
+    rows = parse_game(raw)
+
+    assert expected == 1689
+    assert len(rows) == 1689
+    publication._validate_parsed_rows(rows, expected, SDV_GAME_XWALK_PUBLICATION, 2025)
+
+    (warning,) = publisher_warnings(caplog)
+    message = warning.getMessage()
+    assert "excluded 2 reviewed" in message
+    for index in (1689, 1690):
+        assert f"away {index}|home {index}" in message
+        assert str(401000000 + index) in message
+
+
+def test_game_file_without_exclusions_keeps_raw_count_silently(caplog):
+    raw = game_parquet([raw_game_row(index) for index in range(3)])
+    assert expected_game_rows(raw) == 3
+    assert publisher_warnings(caplog) == []
+
+
+def test_game_exclusions_are_capped():
+    limit = publication.MAX_GAME_XWALK_NO_YAHOO_ROWS
+    assert limit == 10
+    at_limit = [raw_game_row(0)] + [no_yahoo_row(index) for index in range(1, limit + 1)]
+    assert expected_game_rows(game_parquet(at_limit)) == 1
+
+    over_limit = [*at_limit, no_yahoo_row(limit + 1)]
+    with pytest.raises(publication.SourcePublicationError, match=r"has 11 .* limit is 10"):
+        expected_game_rows(game_parquet(over_limit))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"yahoo_game_id": "ncaaf.g.1"},
+        {"yahoo_global_game_id": "ncaaf.global.1"},
+        {"yahoo_date": "2025-09-06", "matchup_key": None},
+        {"matchup_key": None},
+        {"matchup_key": " "},
+        {"espn_game_id": None},
+        {"espn_date": None},
+        {"fox_game_id": None},
+        {"fox_date": None},
+        {"home_team": ""},
+        {"away_team": "   "},
+        {"matched_sources": "espn+fox+yahoo"},
+        {"matched_sources": "espn"},
+        {"matched_sources": None},
+    ],
+)
+def test_unreviewed_null_key_game_row_is_rejected(overrides):
+    raw = game_parquet([raw_game_row(0), no_yahoo_row(1, **overrides)])
+    with pytest.raises(publication.SourcePublicationError, match="outside the reviewed"):
+        expected_game_rows(raw)
+
+
+def test_parser_losing_more_than_the_reviewed_rows_still_fails():
+    raw = game_parquet([raw_game_row(0), raw_game_row(1), no_yahoo_row(2)])
+    expected = expected_game_rows(raw)
+    with pytest.raises(
+        publication.SourcePublicationError,
+        match=r"dropped or added source rows \(expected 2, parsed 1\)",
+    ):
+        publication._validate_parsed_rows(
+            parse_game(raw)[:-1], expected, SDV_GAME_XWALK_PUBLICATION, 2025
+        )
+
+
+def test_game_file_with_every_row_excluded_is_empty():
+    raw = game_parquet([no_yahoo_row(0), no_yahoo_row(1)])
+    expected = expected_game_rows(raw)
+    assert expected == 0
+    with pytest.raises(publication.SourcePublicationError, match="nonempty"):
+        publication._validate_parsed_rows(
+            parse_game(raw), expected, SDV_GAME_XWALK_PUBLICATION, 2025
+        )
+
+
+@pytest.mark.parametrize(
+    "asset,raw_row",
+    [
+        (SDV_FPI_PUBLICATION, fpi_row(last_updated="2025-08-01T00:00:00Z")),
+        (
+            SDV_TEAM_XWALK_PUBLICATION,
+            {k: v for k, v in team_row().items() if k not in {"season", "xwalk_key"}},
+        ),
+    ],
+)
+def test_other_sources_expect_every_raw_row(monkeypatch, asset, raw_row):
+    monkeypatch.setattr(
+        publication,
+        "_reviewed_game_xwalk_exclusions",
+        lambda raw: pytest.fail("only the game crosswalk has reviewed exclusions"),
+    )
+    assert publication._expected_row_count(_parquet_bytes(raw_row), asset, 2025) == 1
+
+
+def run_game_publication(monkeypatch, tmp_path, raw):
+    """Run the real lifecycle and parser with the database boundary faked."""
+    install_ids(monkeypatch)
+    path = tmp_path / "game.parquet"
+    path.write_bytes(raw)
+    events = []
+    monkeypatch.setattr(publication, "get_db_url", lambda: "postgres://fixture")
+    monkeypatch.setattr(publication, "_get_plan", lambda dsn, asset, season: plan(asset))
+
+    def start(dsn, run_id, selected_plan, state):
+        state.started = True
+
+    def stage(dsn, spec, asset, content, ctx, run_id, count, artifact_origin, season_basis):
+        events.append(("stage", count))
+        return publication._StageResult(
+            table=publication._stage_table_name(asset.source_name, run_id),
+            rows=parse_game(content),
+            evidence={"source_rows": count},
+        )
+
+    def publish(dsn, run_id, generation_id, sha, staged, state):
+        events.append(("publish", len(staged.rows)))
+        return generation_id, False, len(staged.rows)
+
+    monkeypatch.setattr(publication, "_start_run", start)
+    monkeypatch.setattr(publication, "_stage_rows", stage)
+    monkeypatch.setattr(publication, "_publish", publish)
+    monkeypatch.setattr(publication, "_drop_stage_table", lambda dsn, table: None)
+    monkeypatch.setattr(
+        publication,
+        "_fail_run",
+        lambda dsn, run_id, generation_id, outcome, state: events.append(("fail", outcome)),
+    )
+    result = publication.run_source_publication(
+        REGISTRY["sdv_game_xwalk"], file_path=str(path), season=2025
+    )
+    return result, events
+
+
+def test_live_shaped_game_file_publishes_keyable_rows(monkeypatch, tmp_path):
+    result, events = run_game_publication(monkeypatch, tmp_path, live_shaped_game_parquet())
+
+    assert result["status"] == "loaded"
+    assert result["rows"] == 1689
+    assert events == [("stage", 1689), ("publish", 1689)]
+
+
+def test_unreviewed_game_row_fails_before_staging_and_logs_reason(monkeypatch, tmp_path, caplog):
+    raw = game_parquet([raw_game_row(0), no_yahoo_row(1, matched_sources="espn")])
+
+    result, events = run_game_publication(monkeypatch, tmp_path, raw)
+
+    assert result["status"] == "failed"
+    assert events == [("fail", "failed")]
+    (record,) = [record for record in caplog.records if record.levelno == logging.ERROR]
+    message = record.getMessage()
+    assert "source=sdv_game_xwalk status=failed" in message
+    assert "error_type=SourcePublicationError pgcode=none" in message
+    assert "outside the reviewed ESPN+Fox-only shape" in message
+
+
+def test_publication_failure_log_omits_driver_message(monkeypatch, caplog):
+    install_ids(monkeypatch)
+    monkeypatch.setattr(publication, "get_db_url", lambda: "postgres://fixture")
+
+    def fail_plan(dsn, asset, season):
+        raise psycopg2.OperationalError("password=do-not-print host=private-host")
+
+    monkeypatch.setattr(publication, "_get_plan", fail_plan)
+
+    result = publication.run_source_publication(REGISTRY["sdv_game_xwalk"], season=2025)
+
+    assert result["status"] == "failed"
+    assert "error_type=OperationalError pgcode=none" in caplog.text
+    assert "do-not-print" not in caplog.text
+    assert "private-host" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)

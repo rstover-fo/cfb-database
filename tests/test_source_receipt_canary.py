@@ -636,6 +636,51 @@ def test_download_uses_source_parser_and_source_specific_summary(monkeypatch, so
         assert evidence["registered_file_name"].endswith("_2025.parquet")
 
 
+def _game_parquet_bytes(**no_yahoo_overrides) -> bytes:
+    """The reviewed 2025 shape: 1,689 Yahoo-matched rows and two ESPN+Fox-only rows."""
+    fixture = Path(__file__).parent / "fixtures/flatfiles/sdv_game_xwalk_sample.parquet"
+    table = pq.read_table(fixture)
+    template = table.to_pylist()[0]
+    rows = [
+        {**template, "matchup_key": f"away {index}|home {index}", "espn_game_id": index}
+        for index in range(1691)
+    ]
+    for row in rows[1689:]:
+        row.update(
+            yahoo_date=None,
+            yahoo_game_id=None,
+            yahoo_global_game_id=None,
+            matched_sources="espn+fox",
+        )
+    rows[-1].update(no_yahoo_overrides)
+    buffer = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), buffer)
+    return buffer.getvalue()
+
+
+def test_download_accepts_reviewed_game_exclusions(monkeypatch):
+    raw = _game_parquet_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    monkeypatch.setattr(
+        canary, "fetch_file", lambda url, *, timeout, retries: FetchedFile(raw, sha, url)
+    )
+
+    artifact = canary._download_and_validate("sdv_game_xwalk", 2025, sha)
+
+    assert artifact.rows == 1689
+
+
+def test_download_rejects_unreviewed_null_key_game_row(monkeypatch):
+    raw = _game_parquet_bytes(matched_sources="espn")
+    sha = hashlib.sha256(raw).hexdigest()
+    monkeypatch.setattr(
+        canary, "fetch_file", lambda url, *, timeout, retries: FetchedFile(raw, sha, url)
+    )
+
+    with pytest.raises(canary.publication.SourcePublicationError, match="outside the reviewed"):
+        canary._download_and_validate("sdv_game_xwalk", 2025, sha)
+
+
 def test_publish_pins_verified_bytes_uses_same_dsn_and_cleans_up(monkeypatch):
     artifact = canary.Artifact(b"exact reviewed bytes", EXPECTED_SHA, 2, (0, 1))
     observed = {}

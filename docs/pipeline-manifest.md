@@ -197,9 +197,9 @@ note and the summary note below.
 
 | # | API Path | Table | Source File | Resource Function | Wired? | Disposition | Primary Key | Year Range | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| 60 | `/playoffs/cfp` | core.cfp_bracket | playoffs.py | cfp_bracket_resource | YES | merge | season | 2014-2026 | WORKING (not yet backfilled) |
-| 61 | `/playoffs/cfp/games` | core.cfp_games | playoffs.py | cfp_games_resource | YES | merge | season, id | 2014-2026 | WORKING (not yet backfilled) |
-| 62 | `/playoffs/cfp/participants` | core.cfp_participants | playoffs.py | cfp_participants_resource | YES | merge | season, team\_\_id | 2014-2026 | WORKING (not yet backfilled) |
+| 60 | `/playoffs/cfp` | core.cfp_bracket | playoffs.py | cfp_bracket_resource | YES | merge | season | 2014-2026 | WORKING (2014-2025 backfill recorded complete 2026-08-30, rollout plan step 2; per-season row counts not recorded) |
+| 61 | `/playoffs/cfp/games` | core.cfp_games | playoffs.py | cfp_games_resource | YES | merge | season, id | 2014-2026 | WORKING (2014-2025 backfill recorded complete 2026-08-30, rollout plan step 2; per-season row counts not recorded) |
+| 62 | `/playoffs/cfp/participants` | core.cfp_participants | playoffs.py | cfp_participants_resource | YES | merge | season, team\_\_id | 2014-2026 | WORKING (2014-2025 backfill recorded complete 2026-08-30, rollout plan step 2; per-season row counts not recorded) |
 | 63 | `/coaches/seasons` | ref.coach_seasons | coaches.py | coach_seasons_resource | YES | merge | coach\_\_id, year, team\_\_id | 2000-2026 | WORKING (not yet backfilled -- every probe call 400'd; field names are from the OpenAPI spec, unverified live) |
 | 64 | `/coaches/tenures` | ref.coach_tenures | coaches.py | coach_tenures_resource | YES (backfill/preseason only -- `--source coach_tenures`, not in load_season.py's SOURCE_ORDER) | merge | id | current | WORKING (loaded 2026-08-30 via backfill-sources.yml `runner=pipeline_run` -- 2,738 rows) |
 | 65 | `/conferences/affiliations` | ref.conference_affiliations | conferences.py | conference_affiliations_resource | YES | merge | team_id, conference_id, start_year | all (bulk) | WORKING (not yet backfilled) |

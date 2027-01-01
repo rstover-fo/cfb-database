@@ -4,7 +4,7 @@
 > only depend on objects listed here as **public**. Everything else is internal and may change
 > without notice.
 
-Last updated: 2026-09-09
+Last updated: 2027-01-01
 
 > **Note on cfb-analytics:** the retired OU-only app (rstover-fo/cfb-analytics) was never a
 > warehouse consumer -- it ran its own DuckDB ingestion. Its unique features (rivals page,
@@ -14,6 +14,14 @@ Last updated: 2026-09-09
 ---
 
 ## Recent Contract Changes
+
+- **2027-01-01 — College Football Playoff views (prepared, not deployed).**
+  Migration `085_cfp_bracket_api.sql` adds `api.cfp_bracket` (one row per
+  season and matchup) and `api.cfp_participants` (one row per season and team),
+  2014 onward. The change is additive. Both are owner-rights views, like the
+  other API views, with SELECT for `anon`, `authenticated` and `analyst_ro`.
+  Column names, NULL meaning and join rules are in the cfb-app table below.
+  See the [cfb-app handoff](handoffs/2027-01-01-cfp-bracket-views-for-cfb-app.md).
 
 - **2026-09-09 — SDV season receipt freshness (prepared, not deployed).**
   Migration `073_sdv_source_freshness.sql` adds
@@ -969,6 +977,8 @@ These are the primary PostgREST-accessible views. Queries go through Supabase cl
 | `api.team_week_features` | **Live** | 52,934 | As-of feature vector entering each team's game -- house Elo, opponent-adjusted EPA, season-to-date production/havoc, and preseason-known constants; the `fitted_v1` modeling substrate. Passthrough of `marts.team_week_features`. Columns: season, season_type, week, week_index, team, conference, game_id, games_played_to_date, elo_pregame, adj_epa_off, adj_epa_def, adj_epa_net, adj_epa_hfa, adj_epa_source, off_epa_per_play, off_success_rate, off_explosiveness_rate, off_plays_per_game, def_epa_per_play_allowed, def_success_rate_allowed, def_explosiveness_rate_allowed, havoc_rate_defense, havoc_rate_offense_allowed, returning_ppa_pct, returning_passing_ppa_pct, returning_rushing_ppa_pct, returning_usage, preseason_sp_rating, preseason_sp_offense, preseason_sp_defense, computed_at, feature_build_version. `week_index` = week for `season_type='regular'`, 100 + week for `'postseason'`. |
 | `api.live_scoreboard` | **Live** | Varies (Saturdays only) | Latest `/scoreboard` poll snapshot per game captured within the last 24 hours -- score, clock, possession, market line, CFBD's and the house closed-form live win probability. **Plain view, not materialized** (always current as of the latest 5-minute poll tick). Legitimately empty outside Saturday polling windows -- not a data-quality failure. Passthrough of `live.scoreboard_snapshots`. Columns: game_id, season, week, season_type, status, period, clock, seconds_remaining, home_team, away_team, home_points, away_points, possession, spread, over_under, cfbd_home_wp, house_live_home_wp, pregame_expected_margin, captured_at |
 | `api.adjusted_epa_week` | **Live** | ~70,900 | Walk-forward ridge-adjusted-EPA coefficients per `(team, season, week_index)`, entering that week only (no leakage) -- the raw as-of fit underlying `api.team_week_features`'s `adj_epa_*` columns. Passthrough of `marts.adjusted_epa_week`. Columns: team, season, week_index, off_coef, def_coef, hfa_coef, mu, plays, lambda, n_teams |
+| `api.cfp_bracket` | **Pending deploy** | -- | College Football Playoff matchups, 2014+. One row per (season, matchup_id). Columns: season, bracket_format, team_count, provider_format, matchup_id, bracket_slot, round, round_name, round_order, matchup_order, bowl_name, start_date, venue, game_id, home_team_id, completed, team1_seed, team1_id, team1, team1_conference, team1_points, team1_from_matchup_id, team1_from_slot, team2_seed, team2_id, team2, team2_conference, team2_points, team2_from_matchup_id, team2_from_slot, winner_team_id, winner, advances_to_matchup_id, advances_to_slot, advances_to_position. `bracket_format` is `4-team` or `12-team`, built from `team_count`; all three format columns are NULL if the season's bracket document is not loaded. **Undecided matchup slots are NULL** (seed, id, name, conference, points). That is expected, not missing data; `teamN_from_slot`/`teamN_from_matchup_id` name the matchup that fills the slot. **`team1`/`team2` are bracket positions, not home/away** -- compare `home_team_id`. Points are provider values and are final only when `completed` is true. `winner` and `winner_team_id` are NULL unless `completed` is true and the scores differ. `completed` is NULL when no game is linked, so filter with `completed=is.true`. `advances_to_*` is NULL for the championship; join `advances_to_matchup_id` to `matchup_id` **within the same season**. A first-round bye has no matchup row: read `first_round_bye` from `api.cfp_participants`. `game_id` is the CFBD game id used by the other game views. |
+| `api.cfp_participants` | **Pending deploy** | -- | College Football Playoff field, 2014+. One row per (season, team_id). Columns: season, bracket_format, team_count, provider_format, team_id, team, conference, seed, committee_rank, bid_type, qualification_reason, conference_champion, qualifying_conference, first_round_bye, outcome, eliminated_round, is_champion. `seed` is the bracket seed and `committee_rank` is the selection committee's ranking; **the two can differ**. `bid_type`, `qualification_reason`, `outcome` and `eliminated_round` are provider values passed through; do not treat them as a fixed list. `eliminated_round` is NULL for a team that has not been eliminated. `is_champion` is NULL until the season's champion is recorded. |
 
 ### House Model Versions
 
@@ -1419,6 +1429,8 @@ cfb-app  -->  api.* views  -->  marts.* matviews  -->  raw tables (core, stats, 
               api.team_playcalling_profile -->  marts.team_playcalling_tendencies
                                                marts.team_situational_success
                                                marts.team_epa_season, ref.teams
+              api.cfp_bracket           -->  core.cfp_games + slots child table, core.cfp_bracket
+              api.cfp_participants      -->  core.cfp_participants, core.cfp_bracket
               public.* views
               public.get_* RPCs
 

@@ -80,6 +80,11 @@
       "id": "warehouse.source.076",
       "path": "src/schemas/migrations/076_fanout_miss_game_sources.sql",
       "kind": "immutable"
+    },
+    {
+      "id": "warehouse.api.085",
+      "path": "src/schemas/migrations/085_cfp_bracket_api.sql",
+      "kind": "immutable"
     }
   ]
 }

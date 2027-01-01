@@ -44,6 +44,11 @@
       "id": "warehouse.f19.073",
       "path": "src/schemas/migrations/073_sdv_source_freshness.sql",
       "kind": "immutable"
+    },
+    {
+      "id": "warehouse.api.085",
+      "path": "src/schemas/migrations/085_cfp_bracket_api.sql",
+      "kind": "immutable"
     }
   ],
   "version": 1

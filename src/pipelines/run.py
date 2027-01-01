@@ -1028,8 +1028,8 @@ def run_metrics_wp_pipeline(
 
     Returns:
         Summary dict: seasons, games considered, `missing` (the FULL backlog,
-        not the capped slice), `loaded_this_run`, `deferred`, batches run, and
-        the list of dlt LoadInfo objects (one per batch).
+        not the capped slice), `loaded_this_run`, `deferred`, batches run,
+        `rows_written`, and the list of dlt LoadInfo objects (one per batch).
     """
     import psycopg2
     import psycopg2.errors
@@ -1094,6 +1094,7 @@ def run_metrics_wp_pipeline(
             "loaded_this_run": 0,
             "deferred": 0,
             "batches": 0,
+            "rows_written": 0,
         }
 
     rate_limiter = get_rate_limiter()
@@ -1113,6 +1114,7 @@ def run_metrics_wp_pipeline(
             "loaded_this_run": 0,
             "deferred": deferred,
             "batches": 0,
+            "rows_written": 0,
             "error": msg,
         }
 
@@ -1126,12 +1128,21 @@ def run_metrics_wp_pipeline(
     )
 
     all_info = []
-    for i, game_batch in enumerate(batches, 1):
-        print(f"\n  --- Batch {i}/{len(batches)}: {len(game_batch)} games ---")
-        source = metrics_wp_source(game_ids=game_batch, game_seasons=game_seasons)
-        info = pipeline.run(source)
-        all_info.append(info)
-        print(f"  Batch {i} complete: {info}")
+    rows_written = 0
+    try:
+        for i, game_batch in enumerate(batches, 1):
+            print(f"\n  --- Batch {i}/{len(batches)}: {len(game_batch)} games ---")
+            source = metrics_wp_source(game_ids=game_batch, game_seasons=game_seasons)
+            info = pipeline.run(source)
+            all_info.append(info)
+            normalize_info = pipeline.last_trace.last_normalize_info
+            if normalize_info is not None:
+                rows_written += int(normalize_info.row_counts.get("win_probability", 0))
+            print(f"  Batch {i} complete: {info}")
+    finally:
+        # Also runs when a later batch raises, so committed rows are recorded.
+        if rows_written > 0:
+            _analyze_win_probability()
 
     print(f"\n=== Win probability load complete: {len(batches)} batches ===")
     return {
@@ -1141,8 +1152,31 @@ def run_metrics_wp_pipeline(
         "loaded_this_run": len(game_ids),
         "deferred": deferred,
         "batches": len(batches),
+        "rows_written": rows_written,
         "info": all_info,
     }
+
+
+def _analyze_win_probability() -> None:
+    """Analyze metrics.win_probability after a load that wrote rows.
+
+    marts.data_freshness dates a table's activity by its vacuum/analyze times,
+    and these small incremental loads rarely trigger autoanalyze. Call this only
+    after writing rows, so a stopped load still goes stale. Best effort: a
+    failure is logged and never changes the load's outcome.
+    """
+    import psycopg2
+
+    try:
+        conn = psycopg2.connect(_metrics_wp_db_url())
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("ANALYZE metrics.win_probability")
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("ANALYZE metrics.win_probability failed", exc_info=True)
 
 
 def _dedup_rows(*row_lists) -> list[tuple]:

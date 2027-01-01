@@ -201,6 +201,27 @@ def _mock_conn(candidate_rows, existing_rows=None, existing_raises=None):
     return conn
 
 
+def _mock_pipeline(*rows_per_batch):
+    """A mock dlt pipeline whose normalize trace reports real row counts.
+
+    A bare MagicMock count converts to 1, which would look like rows written.
+    Pass one count (or exception) per batch; with none, every batch writes 0.
+    """
+    pipeline = MagicMock()
+    pipeline.last_trace.last_normalize_info.row_counts = {}
+    outcomes = iter(rows_per_batch)
+
+    def run(source):
+        outcome = next(outcomes, 0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        pipeline.last_trace.last_normalize_info.row_counts = {"win_probability": outcome}
+        return "load-info"
+
+    pipeline.run.side_effect = run
+    return pipeline
+
+
 class TestRunMetricsWpPipelineBatching:
     def test_chunks_missing_games_into_batch_size_groups(self):
         """120 missing games at batch_size=50 -> 3 pipeline.run() calls
@@ -210,8 +231,7 @@ class TestRunMetricsWpPipelineBatching:
         candidate_rows = [(i, 2024) for i in range(1, 121)]
         conn = _mock_conn(candidate_rows, existing_rows=[])
 
-        mock_pipeline = MagicMock()
-        mock_pipeline.run.return_value = "load-info"
+        mock_pipeline = _mock_pipeline()
 
         with (
             patch("src.pipelines.run._metrics_wp_db_url", return_value="postgres://fake"),
@@ -233,7 +253,7 @@ class TestRunMetricsWpPipelineBatching:
         candidate_rows = [(1, 2024), (2, 2024), (3, 2024)]
         conn = _mock_conn(candidate_rows, existing_rows=[(1,), (2,)])
 
-        mock_pipeline = MagicMock()
+        mock_pipeline = _mock_pipeline()
 
         with (
             patch("src.pipelines.run._metrics_wp_db_url", return_value="postgres://fake"),
@@ -259,7 +279,7 @@ class TestRunMetricsWpPipelineBatching:
         candidate_rows = [(1, 2014), (2, 2014)]
         conn = _mock_conn(candidate_rows, existing_raises=psycopg2.errors.UndefinedTable())
 
-        mock_pipeline = MagicMock()
+        mock_pipeline = _mock_pipeline()
 
         with (
             patch("src.pipelines.run._metrics_wp_db_url", return_value="postgres://fake"),
@@ -327,7 +347,7 @@ class TestRunMetricsWpPipelineBudgetGuard:
         mock_rate_limiter = MagicMock()
         mock_rate_limiter.check_budget.return_value = True
 
-        mock_pipeline = MagicMock()
+        mock_pipeline = _mock_pipeline()
 
         with (
             patch("src.pipelines.run._metrics_wp_db_url", return_value="postgres://fake"),
@@ -340,3 +360,128 @@ class TestRunMetricsWpPipelineBudgetGuard:
 
         assert result["batches"] == 1
         mock_pipeline.run.assert_called_once()
+
+
+class TestRunMetricsWpPipelineAnalyze:
+    """data_freshness dates this table by analyze time, so the runner analyzes
+    it after writing rows -- and only then."""
+
+    ANALYZE = "ANALYZE metrics.win_probability"
+
+    def _run(self, conn, pipeline, n_games=3, existing=(), budget=True):
+        from src.pipelines.run import run_metrics_wp_pipeline
+
+        conn.cursor.return_value.__enter__.return_value.fetchall.side_effect = [
+            [(i, 2024) for i in range(1, n_games + 1)],
+            [(i,) for i in existing],
+        ]
+        rate_limiter = MagicMock()
+        rate_limiter.check_budget.return_value = budget
+        rate_limiter.remaining = 0
+
+        with (
+            patch("src.pipelines.run._metrics_wp_db_url", return_value="postgres://fake"),
+            patch("psycopg2.connect", return_value=conn),
+            patch("src.pipelines.run.get_rate_limiter", return_value=rate_limiter),
+            patch("src.pipelines.run.dlt.pipeline", return_value=pipeline),
+            patch("src.pipelines.run.metrics_wp_source"),
+        ):
+            return run_metrics_wp_pipeline(seasons=[2024], batch_size=2)
+
+    def _statements(self, conn):
+        cursor = conn.cursor.return_value.__enter__.return_value
+        return [call.args[0] for call in cursor.execute.call_args_list]
+
+    def test_analyzes_once_after_all_batches(self):
+        conn = MagicMock()
+        pipeline = _mock_pipeline(300, 150)
+        batches_done_at_analyze = []
+
+        def execute(sql, params=None):
+            if sql == self.ANALYZE:
+                batches_done_at_analyze.append(pipeline.run.call_count)
+
+        conn.cursor.return_value.__enter__.return_value.execute.side_effect = execute
+
+        result = self._run(conn, pipeline)
+
+        assert result["rows_written"] == 450
+        assert self._statements(conn).count(self.ANALYZE) == 1
+        assert batches_done_at_analyze == [2]
+        assert conn.autocommit is True
+
+    def test_zero_rows_normalized_skips_analyze(self):
+        conn = MagicMock()
+
+        result = self._run(conn, _mock_pipeline(0, 0))
+
+        assert result["batches"] == 2
+        assert result["rows_written"] == 0
+        assert self.ANALYZE not in self._statements(conn)
+
+    def test_missing_normalize_trace_skips_analyze(self):
+        conn = MagicMock()
+        pipeline = MagicMock()
+        pipeline.last_trace.last_normalize_info = None
+
+        result = self._run(conn, pipeline)
+
+        assert result["rows_written"] == 0
+        assert self.ANALYZE not in self._statements(conn)
+
+    def test_no_missing_games_skips_analyze(self):
+        conn = MagicMock()
+
+        result = self._run(conn, _mock_pipeline(), existing=(1, 2, 3))
+
+        assert result["rows_written"] == 0
+        assert self.ANALYZE not in self._statements(conn)
+
+    def test_refused_budget_skips_analyze(self):
+        conn = MagicMock()
+
+        result = self._run(conn, _mock_pipeline(), budget=False)
+
+        assert "error" in result
+        assert result["rows_written"] == 0
+        assert self.ANALYZE not in self._statements(conn)
+
+    def test_later_batch_failure_still_analyzes_and_propagates(self):
+        conn = MagicMock()
+        failure = RuntimeError("batch 2 failed")
+
+        with pytest.raises(RuntimeError) as exc_info:
+            self._run(conn, _mock_pipeline(300, failure))
+
+        assert exc_info.value is failure
+        assert self._statements(conn).count(self.ANALYZE) == 1
+
+    def test_analyze_failure_does_not_mask_batch_failure(self):
+        conn = MagicMock()
+        failure = RuntimeError("batch 2 failed")
+
+        def execute(sql, params=None):
+            if sql == self.ANALYZE:
+                raise RuntimeError("analyze failed")
+
+        conn.cursor.return_value.__enter__.return_value.execute.side_effect = execute
+
+        with pytest.raises(RuntimeError) as exc_info:
+            self._run(conn, _mock_pipeline(300, failure))
+
+        assert exc_info.value is failure
+
+    def test_analyze_failure_warns_and_returns_summary(self, caplog):
+        conn = MagicMock()
+
+        def execute(sql, params=None):
+            if sql == self.ANALYZE:
+                raise RuntimeError("analyze failed")
+
+        conn.cursor.return_value.__enter__.return_value.execute.side_effect = execute
+
+        result = self._run(conn, _mock_pipeline(300, 150))
+
+        assert result["rows_written"] == 450
+        assert result["batches"] == 2
+        assert "ANALYZE metrics.win_probability failed" in caplog.text

@@ -95,6 +95,11 @@
       "id": "warehouse.access.086",
       "path": "src/schemas/migrations/086_analyst_query_definer.sql",
       "kind": "immutable"
+    },
+    {
+      "id": "warehouse.recruiting.087",
+      "path": "src/schemas/migrations/087_transfer_portal_history.sql",
+      "kind": "immutable"
     }
   ]
 }

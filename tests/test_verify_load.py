@@ -1078,6 +1078,7 @@ def test_verify_includes_receipt_check_after_legacy_check(monkeypatch):
         "check_variant_twins",
         "check_massey_composite",
         "check_availability_archive",
+        "check_portal_history",
     ]
     seen = []
     for name in checks:
@@ -1350,3 +1351,76 @@ class TestCheckSeasonFinality:
             capsys.readouterr().out
         )
         assert cur.queries[-1] == "ROLLBACK TO SAVEPOINT season_finality"
+
+
+class TestCheckPortalHistory:
+    NOW = datetime(2027, 3, 10, 12, tzinfo=UTC)
+
+    def _run(self, results, capsys):
+        from scripts.verify_load import Report, check_portal_history
+
+        cur = _SequencedCursor(results)
+        report = Report()
+        check_portal_history(cur, report, now=self.NOW)
+        return capsys.readouterr().out, report, cur
+
+    def _checks(self, latest_age, counted_age):
+        latest = None if latest_age is None else self.NOW - latest_age
+        counted = None if counted_age is None else self.NOW - counted_age
+        return [("recruiting.transfer_portal_checks",), (latest, counted)]
+
+    def test_table_absent_warns(self, capsys):
+        output, report, _ = self._run([(None,)], capsys)
+
+        assert "[WARN] portal_history: table absent (migration 087 not applied)" in output
+        assert report.failures == 0
+
+    def test_no_check_for_the_season_warns(self, capsys):
+        output, report, cur = self._run(self._checks(None, None), capsys)
+
+        assert "[WARN] portal_history: season=2027: no check recorded" in output
+        assert report.failures == 0
+        assert cur.queries[-2][1] == (2027,)  # the last query releases the savepoint
+
+    def test_fresh_check_passes(self, capsys):
+        age = timedelta(days=3)
+
+        output, report, _ = self._run(self._checks(age, age), capsys)
+
+        assert "[PASS] portal_history" in output
+        assert report.failures == 0
+
+    def test_old_check_fails(self, capsys):
+        age = timedelta(days=3, minutes=1)
+
+        output, report, _ = self._run(self._checks(age, age), capsys)
+
+        assert "[FAIL] portal_history" in output
+        assert report.failures == 1
+
+    @pytest.mark.parametrize("counted_age", [timedelta(days=4), None], ids=["old", "never"])
+    def test_paused_removals_warn(self, counted_age, capsys):
+        output, report, _ = self._run(self._checks(timedelta(hours=1), counted_age), capsys)
+
+        assert "[WARN] portal_history: season=2027: removals paused" in output
+        assert report.failures == 0
+
+    def test_query_error_warns(self, capsys):
+        # No canned result, so the first fetchone raises.
+        output, report, _ = self._run([], capsys)
+
+        assert "[WARN] portal_history: check could not run" in output
+        assert report.failures == 0
+
+    def test_naive_now_is_read_as_utc(self, capsys):
+        from scripts.verify_load import Report, check_portal_history
+
+        age = timedelta(days=3, minutes=1)
+        report = Report()
+
+        check_portal_history(
+            _SequencedCursor(self._checks(age, age)), report, now=self.NOW.replace(tzinfo=None)
+        )
+
+        assert "[FAIL] portal_history: season=2027" in capsys.readouterr().out
+        assert report.failures == 1

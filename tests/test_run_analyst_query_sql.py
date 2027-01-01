@@ -57,7 +57,6 @@ def test_migration_is_listed_in_both_manifests():
         production_ids.index("warehouse.access.086")
         == production_ids.index("warehouse.api.085") + 1
     )
-    assert production_ids[-1] == "warehouse.access.086"
     assert "warehouse.marts.074" not in production_ids
 
 

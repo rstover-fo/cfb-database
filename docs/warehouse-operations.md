@@ -271,6 +271,136 @@ check reports `marts.player_game_epa` as drift.
 Remove the stopgap after a released refresh has been measured with nested loops
 on.
 
+## Transfer portal history
+
+`recruiting.transfer_portal` keeps only the latest value of each row and never
+drops a row that leaves the CFBD feed. Migration `087_transfer_portal_history.sql`
+(prepared, not deployed) adds two private, append-only tables that keep the
+history. The writer is `src/pipelines/utils/portal_history.py`, called by
+`run_recruiting_pipeline`. It reads the `/player/portal` responses the load
+already fetches, so it makes no extra CFBD calls.
+
+### What is recorded
+
+- `recruiting.transfer_portal_checks`: one row per recorded response for a
+  season, including responses with no changes. No row means no check was
+  recorded.
+- `recruiting.transfer_portal_changes`: one row per change to an entry, with the
+  full tracked values after the change. The latest state of an entry is its
+  highest `entry_version` per season and `entry_key`.
+
+| `change_type` | Meaning |
+|---|---|
+| `baseline` | Already listed when recording began |
+| `entered` | First seen later |
+| `changed` | A tracked value differs; `changed_fields` names which |
+| `removed` | CFBD stopped listing it. This is usually a withdrawal, but it is not proof of one |
+| `returned` | Listed again after a removal |
+
+`entry_key` is a hash of the normalized first name, last name and origin. It is
+not a player ID: a corrected name or origin shows as `removed` plus `entered`.
+If one response holds different rows with the same key, `colliding_entries`
+keeps all of them and the typed columns show only one, so treat the entry as
+ambiguous.
+
+Only seasons from 2027 on are recorded. There is no backfill, because values
+overwritten earlier are gone. The loader first requests a season on January 1,
+so December entries arrive as `baseline`.
+
+### When absences count
+
+A row that is present always counts. An absence counts only when the response
+looks complete. "Active" entries are known entries that are not removed, and
+"absent" entries are active entries missing from the response.
+
+| Situation | `absence_rule` | Effect on absences |
+|---|---|---|
+| Request failed | no check row | Nothing recorded |
+| No valid entries, any invalid row, or absent > 25 **and** > 50% of active | `not_counted` | No counter moves and nothing is removed |
+| Absent > 25 **and** > 5% of active | `mass` | Removed after 3 counted absences spanning at least 68 hours |
+| Anything else | `standard` | Removed after 2 counted absences spanning at least 20 hours |
+
+A sighting in any response, including a `not_counted` one, clears the entry's
+counter. `mass` does not block removals; it delays them. The thresholds are
+judgment calls that have not been tested against daily portal traffic.
+
+An invalid row is not an object, has a different `season` from the requested
+year, lacks a first or last name, has a NUL character in a text value, or has a
+value that cannot be parsed. Invalid rows are counted and skipped, and the row
+index and reason of the first five are logged at WARNING. If a response is not a
+list, if it has rows but none is valid, or if a tracked field is missing from
+every row while active entries have values for it, the recorder raises and writes
+nothing for that response.
+
+A response that is not newer than the season's last check is skipped.
+
+### Failure behavior
+
+Each season's check commits in its own transaction, after the dlt load has
+committed. A check row never exists without its changes.
+
+- **Tables missing** (087 not applied): the recorder logs a warning and the load
+  continues.
+- **Any other recorder error:** the load unit fails and the run ends red. The
+  loaded data stays, but as for any failed source, recaps are skipped that day.
+  When one run records several seasons, the remaining seasons are still recorded
+  before the first error is raised, unless the database connection is closed.
+- **Response is not a list** (for example `{}` or `{"data": []}`): the response
+  is kept, so the load's other resources are not cut short. The recorder then
+  raises `PortalShapeError` and writes no check for that season, which fails the
+  unit as above. If the dlt load itself fails on such a response, the load error
+  is the one reported.
+- **Load fails after the portal response arrived:** the response is still
+  recorded, and the original load error is reported. The history can therefore be
+  ahead of `recruiting.transfer_portal`.
+
+### Deployment
+
+087 is listed in both `warehouse-manifest.json` and `production-manifest.json`.
+Apply it with the `Deploy Schema` workflow: `managed_plan`, then
+`managed_upgrade`. An upgrade applies every pending entry in one transaction, so
+read the plan output first. Do not use `run_migrations.py --file`.
+
+087 removes every non-owner privilege from its tables, sequences and trigger
+function. Do not re-run the old
+`src/schemas/migrations/grant_read_access_for_security_invoker.sql`: it grants
+`SELECT` on all tables in `recruiting`, which would give `anon` and
+`authenticated` read access to both history tables.
+
+Code and migration can deploy in either order as far as the recorder is
+concerned. Between the merge and the upgrade:
+
+- The [catalog drift check](#catalog-drift-check) reports both tables as missing.
+- `scripts/run_source_receipt_canary.py` fails, because it requires the
+  production ledger to match `production-manifest.json` exactly. The scheduled
+  SDV receipt workflows use the same check when they are active.
+
+### Checking and querying
+
+The `portal_history` check in `scripts/verify_load.py` looks at the current UTC
+year:
+
+| Result | Status |
+|---|---|
+| Table missing | WARN |
+| No check for the season | WARN |
+| Latest check older than 3 days | FAIL |
+| No counted check in the last 3 days (removals paused) | WARN |
+| Otherwise | PASS |
+
+A query error is a WARN.
+
+```sql
+-- The portal as it was known at a point in time.
+SELECT * FROM (
+    SELECT DISTINCT ON (entry_key) *
+    FROM recruiting.transfer_portal_changes
+    WHERE season = 2027 AND observed_at <= '2027-01-15T12:00:00Z'
+    ORDER BY entry_key, entry_version DESC
+) latest
+WHERE change_type <> 'removed';
+```
+
 ## Workflow refresh dependencies (F10)
 
 The daily workflow runs load/compute, calls the reusable flat-file workflow,

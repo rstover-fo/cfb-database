@@ -114,6 +114,7 @@ from scripts.compute_predictions import (
     epa_margin,
     fetch_market_from_lines,
 )
+from scripts.research_registry import NotAuthorized, require_development_season
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -821,6 +822,11 @@ def main() -> None:
     if args.start_season > args.end_season:
         logger.error(f"--start-season {args.start_season} is after --end-season {args.end_season}")
         sys.exit(1)
+    try:
+        require_development_season(args.end_season)
+    except NotAuthorized as exc:
+        logger.error(str(exc))
+        sys.exit(3)
 
     import psycopg2
 

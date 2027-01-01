@@ -51,6 +51,7 @@ files. A missing skill tool is not a blocker: read its `SKILL.md` directly.
 | CFBD requests, response fields, auth, or retries | `.agents/skills/cfbd-api/SKILL.md` |
 | Ingestion resources, merge behavior, orchestration, or budgeting | `.agents/skills/dlt-pipelines/SKILL.md`; `docs/pipeline-manifest.md` for endpoint mappings |
 | Features, statistical screening, training, or backtests | `docs/modeling-contract.md`; the design sections it identifies |
+| Proposing or testing a modeling idea; anything that reads 2026 results | `docs/research/README.md` |
 | Postgres query/schema performance | Relevant references in `.agents/skills/supabase-postgres-best-practices/SKILL.md`; project contracts govern project-specific design |
 | Operating the warehouse or investigating past incidents | `docs/warehouse-operations.md` |
 | Harness setup, cloud bootstrap, or instruction maintenance | `docs/agent-setup.md` |

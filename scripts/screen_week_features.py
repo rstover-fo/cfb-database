@@ -33,13 +33,15 @@ Control modes:
 
 The v2 amendment was pre-registered 2026-07-28 in response to the PR #59
 review before any v2 run.
+
+Runs only for a hypothesis registered on main; see docs/research/README.md.
 """
 
 import argparse
 import math
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from statistics import pstdev
 from typing import Any
 
@@ -47,6 +49,12 @@ from scripts.build_features import (
     POSTSEASON_WEEK_OFFSET,
     compute_week_index,
     leak_free_week_index,
+)
+from scripts.research_registry import (
+    NotAuthorized,
+    registered_candidates,
+    require_test,
+    result_line,
 )
 from scripts.score_fitted import (
     fetch_available_train_through,
@@ -376,7 +384,9 @@ def apply_verdicts(results: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]
 
 
 def screen_frame(
-    frame: list[dict[str, Any]], control_mode: str = CONTROL_MODE_FEATURES
+    frame: list[dict[str, Any]],
+    control_mode: str = CONTROL_MODE_FEATURES,
+    candidates: Sequence[str] = CANDIDATE_COLUMNS,
 ) -> list[dict[str, Any]]:
     """Screen each candidate on its own complete-case game sample."""
     if control_mode not in CONTROL_MODES:
@@ -384,7 +394,7 @@ def screen_frame(
 
     controls = SCREEN_CONTROLS if control_mode == CONTROL_MODE_FEATURES else (CONTROL_MODEL_MARGIN,)
     raw_results: list[dict[str, Any]] = []
-    for candidate in CANDIDATE_COLUMNS:
+    for candidate in candidates:
         rows = complete_cases(frame, ["home_margin", *controls, candidate])
         n_games = len(rows)
         if n_games < 3:
@@ -613,6 +623,23 @@ def assert_screen_coverage(frame: list[dict[str, Any]], results: list[dict[str, 
         )
 
 
+def result_measurements(results: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Screen results in the shape the hypothesis registry records."""
+    return [
+        {
+            "unit": row["candidate"],
+            "n": row["n_games"],
+            "values": {
+                "partial_r": row["partial_r"],
+                "abs_partial_r": abs(row["partial_r"]),
+                "p_value": row["p_value"],
+                "bh_q": row["bh_q"],
+            },
+        }
+        for row in results
+    ]
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI parser separately so its defaults stay unit-testable."""
     parser = argparse.ArgumentParser(description="Screen in-season team-week features")
@@ -624,6 +651,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=CONTROL_MODE_FEATURES,
         help="features=pre-registered Elo/EPA controls; model-margin=v2 frozen margin control",
     )
+    parser.add_argument(
+        "--hypothesis",
+        default=None,
+        help="Registered hypothesis ID, such as H-0001 (required)",
+    )
     return parser
 
 
@@ -632,6 +664,17 @@ def main() -> None:
     args = parser.parse_args()
     if args.start_season > args.end_season:
         parser.error("--start-season cannot be after --end-season")
+
+    model_margin = args.control_mode == CONTROL_MODE_MODEL_MARGIN
+    try:
+        registration = require_test(
+            args.hypothesis,
+            runner="screen-v2" if model_margin else "screen",
+            window=(args.start_season, args.end_season),
+            available=CANDIDATE_COLUMNS,
+        )
+    except NotAuthorized as exc:
+        parser.exit(3, f"NOT AUTHORIZED: {exc}\n")
 
     import psycopg2
 
@@ -645,9 +688,14 @@ def main() -> None:
             frame = build_model_margin_frame(games, drives, weekly_net_epa, fits)
         else:
             frame = build_screen_frame(games, drives, weekly_net_epa)
-        results = screen_frame(frame, args.control_mode)
-        assert_screen_coverage(frame, results)
+        results = screen_frame(frame, args.control_mode, registered_candidates(registration))
+        try:
+            assert_screen_coverage(frame, results)
+        except RuntimeError:
+            print(result_line(registration, "untestable", []))
+            raise
         report(results, args.control_mode, (row["season"] for row in frame))
+        print(result_line(registration, "measured", result_measurements(results)))
     finally:
         conn.close()
 

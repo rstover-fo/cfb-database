@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -22,6 +24,26 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: python scripts/check_agent_setup.py
+      - name: Hypothesis registry is append-only
+        # The base is main before this change. For a PR, that is the merge commit's
+        # first parent. A push can hold several commits (a rebase merge, say), where
+        # HEAD^1 is inside the push, so use the tip from before it. With no earlier
+        # tip (a new branch), fail: there is nothing safe to compare with.
+        # The fetch and tag list are their own commands, so a failure stops the step.
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            BASE="HEAD^1"
+          elif [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "::error::No commit from before this push, so the registry cannot be compared."
+            exit 1
+          else
+            BASE="$BEFORE"
+            git fetch --no-tags --depth=1 origin "$BASE"
+          fi
+          git ls-remote --tags origin > "$RUNNER_TEMP/claims.txt"
+          python scripts/research_registry.py check --base "$BASE" --claims-file "$RUNNER_TEMP/claims.txt"
       - run: node --test infra/scheduler/worker.test.mjs
 
   test:

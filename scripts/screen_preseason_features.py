@@ -264,10 +264,12 @@ Usage:
         Preflight only: verify every source column this script reads exists,
         and exit. Run this first -- the candidate SQL spans six schemas.
 
-    python scripts/screen_preseason_features.py
-        Screen every candidate over the default 2015-2025 window.
+    python scripts/screen_preseason_features.py --hypothesis H-0001
+        Screen the registered candidates over the default 2015-2025 window.
+        Runs only through .github/workflows/model-experiments.yml.
 
-    python scripts/screen_preseason_features.py --from 2015 --to 2025
+    python scripts/screen_preseason_features.py --hypothesis H-0001 --from 2015 --to 2025
+        Same, with an explicit window. Runs only through model-experiments.yml.
 
 Prints one line per candidate:
     SCREEN_RESULT feature={f} n={n} partial_r={r} p={p} q={q} verdict={ship|reject}
@@ -279,6 +281,13 @@ import argparse
 import logging
 import math
 import sys
+
+from scripts.research_registry import (
+    NotAuthorized,
+    registered_candidates,
+    require_test,
+    result_line,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -1568,6 +1577,30 @@ def report(results: list[dict], from_season: int, to_season: int) -> int:
     return shipped
 
 
+def result_measurements(results: list[dict]) -> list[dict]:
+    """Screen results in the shape the hypothesis registry records.
+
+    An untestable row carries 0.0 as a placeholder, not a measurement, so its
+    correlations are recorded as null.
+    """
+    measurements = []
+    for row in results:
+        partial_r = None if row["untestable"] else row["partial_r"]
+        measurements.append(
+            {
+                "unit": row["feature"],
+                "n": row["n"],
+                "values": {
+                    "partial_r": partial_r,
+                    "abs_partial_r": None if partial_r is None else abs(partial_r),
+                    "p_value": row["p"],
+                    "bh_q": row["q"],
+                },
+            }
+        )
+    return measurements
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Screen candidate preseason features for incremental "
@@ -1605,11 +1638,28 @@ def main() -> None:
         help="Report how many rows each zero-filled candidate had substituted "
         "by COALESCE, then exit. Diagnostic only -- no verdicts.",
     )
+    parser.add_argument(
+        "--hypothesis",
+        default=None,
+        help="Registered hypothesis ID, such as H-0001 (required)",
+    )
     args = parser.parse_args()
 
     if args.from_season > args.to_season:
         logger.error("--from %d is after --to %d", args.from_season, args.to_season)
         sys.exit(1)
+
+    registration = None
+    if not (args.probe or args.check_schema or args.audit_imputation):
+        try:
+            registration = require_test(
+                args.hypothesis,
+                runner="screen-preseason",
+                window=(args.from_season, args.to_season),
+                available=CANDIDATE_COLUMNS,
+            )
+        except NotAuthorized as exc:
+            parser.exit(3, f"NOT AUTHORIZED: {exc}\n")
 
     import psycopg2
 
@@ -1664,13 +1714,13 @@ def main() -> None:
                 args.from_season,
                 args.to_season,
             )
+            print(result_line(registration, "untestable", []))
             sys.exit(1)
-        logger.info(
-            "Screening %d candidate(s) over %d team-season(s)", len(CANDIDATE_COLUMNS), len(frame)
-        )
-
-        results = screen(frame, CANDIDATE_COLUMNS)
+        names = registered_candidates(registration)
+        logger.info("Screening %d candidate(s) over %d team-season(s)", len(names), len(frame))
+        results = screen(frame, names)
         report(results, args.from_season, args.to_season)
+        print(result_line(registration, "measured", result_measurements(results)))
     finally:
         conn.close()
 

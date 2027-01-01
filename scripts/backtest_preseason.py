@@ -97,6 +97,7 @@ import sys
 import numpy as np
 
 from scripts.compute_predictions import get_db_url
+from scripts.research_registry import NotAuthorized, require_development_season
 from scripts.score_fitted import (
     fetch_available_train_through,
     load_fit,
@@ -1118,6 +1119,10 @@ def main() -> None:
 
     if args.start > args.end:
         parser.error("--start must not be after --end")
+    try:
+        require_development_season(args.end)
+    except NotAuthorized as exc:
+        parser.exit(3, f"NOT AUTHORIZED: {exc}\n")
 
     if args.sweep_strength_share:
         try:

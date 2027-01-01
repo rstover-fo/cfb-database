@@ -77,6 +77,15 @@ STINTS = (
     # A position no role lists.
     ("rb-db", "rushing", "Dan Back", 2021, "Gamma", 80, 8, "DB", NO_ROW),
     ("rb-db", "rushing", "Dan Back", 2022, "Beta", 80, 8, "DB", NO_ROW),
+    # Roster and stats disagree in one season.
+    ("rb-cross", "rushing", "Cal Cross", 2021, "Notre Dame", 90, 9, "RB", "WR"),
+    ("rb-cross", "rushing", "Cal Cross", 2022, "Pacific", 90, 9, "RB", NO_ROW),
+    # Duplicate stats rows disagree; the roster position must not hide that.
+    ("rb-dupcross", "rushing", "Cruz Cross", 2021, "Gamma", 90, 9, "RB", "RB"),
+    ("rb-dupcross", "rushing", "Cruz Cross", 2022, "Pacific", 90, 9, "RB", NO_ROW),
+    # Roster and stats agree.
+    ("rb-agree", "rushing", "Abby Agree", 2021, "Gamma", 90, 9, "RB", "RB"),
+    ("rb-agree", "rushing", "Abby Agree", 2022, "Alpha", 90, 9, "RB", "RB"),
 )
 # Repeats a row above (dlt does not constrain the merge key), then one person
 # whose ID changed between schools.
@@ -86,7 +95,10 @@ EXTRA_ROSTER = (
     ("new-b", "Ned", "Newid", "Beta", 2022, "WR"),
     ("rb-dup", "Dee", "Dup", "Beta", 2022, "WR"),
 )
-EXTRA_STATS = ((2022, "rb-dupstats", "Gamma", "WR"),)
+EXTRA_STATS = (
+    (2022, "rb-dupstats", "Gamma", "WR"),
+    (2021, "rb-dupcross", "Gamma", "WR"),
+)
 PORTAL = (
     (2022, "Quinn", "Up", "Beta", "Alpha"),
     (2022, "Ned", "Newid", "Gamma", "Beta"),
@@ -190,6 +202,7 @@ EXPECTED_PAIRS = {
     ("qb-pac", 2023): ("transfer", "Alpha", "Pacific", "P4", "G5", True, True, True),
     ("qb-stay", 2021): ("stay", "Alpha", "Alpha", "P4", "P4", True, True, True),
     ("qb-up", 2021): ("transfer", "Beta", "Alpha", "G5", "P4", True, True, False),
+    ("rb-agree", 2021): ("transfer", "Gamma", "Alpha", "G5", "P4", True, True, False),
     ("rb-ghost", 2021): ("transfer", "Ghost", "Alpha", "UNKNOWN", "P4", False, False, False),
     ("rb-name", 2021): ("transfer", "Gamma", "Alpha", "G5", "P4", True, True, False),
     ("rb-stats", 2021): ("transfer", "Delta", "Beta", "FCS", "G5", True, True, False),
@@ -199,23 +212,24 @@ EXPECTED_PAIRS = {
 # low, usable, high, players, with WEPA, stayers, recent, verdict
 EXPECTED_POSITIONS = {
     "QB": (5, 4, 3, 3, 1, 1, 2, "STOP"),
-    "RB": (2, 2, 0, 2, 0, 0, 0, "STOP"),
+    "RB": (3, 3, 0, 3, 0, 0, 0, "STOP"),
     "WR_TE": (1, 1, 0, 1, 0, 0, 0, "CONTEXT"),
 }
 
 # observed, out of, status
 EXPECTED_CHECKS = {
     "same_id_after_transfer": (1, 2, "review"),
-    "on_both_rosters": (4, 6, "review"),
-    "name_changed": (2, 6, "review"),  # one name differs, one is missing
+    "on_both_rosters": (5, 7, "review"),
+    "name_changed": (2, 7, "review"),  # one name differs, one is missing
     "same_route_max": (5, None, "ok"),  # Beta to Alpha 2022, every role
-    "unknown_position": (1, 8, "review"),
-    "dropped_for_position": (4, 13, "info"),  # rb-switch, rb-dup, rb-dupstats, rb-db
-    "unknown_level": (1, 7, "review"),
+    "unknown_position": (1, 9, "review"),
+    # rb-switch, rb-dup, rb-dupstats, rb-db, rb-cross, rb-dupcross
+    "dropped_for_position": (6, 16, "info"),
+    "unknown_level": (1, 8, "review"),
     "fewest_p4_teams": (0, None, "review"),  # no games before 2021
     "most_p4_teams": (3, None, "review"),
     "fcs_team_seasons_with_epa": (1, 4, "review"),
-    "two_teams_in_one_season": (1, 36, "info"),
+    "two_teams_in_one_season": (1, 42, "info"),
     "moves_with_a_missed_season": (1, None, "info"),
     "last_season_in_mart": (2024, None, "ok"),
 }
@@ -290,7 +304,7 @@ def check_readiness(rows):
         ("QB", "P4 to G5"): (1, "THIN"),
         ("QB", "P4 to P4"): (1, "THIN"),
         ("RB", "FCS to G5"): (1, "THIN"),
-        ("RB", "G5 to P4"): (1, "THIN"),
+        ("RB", "G5 to P4"): (2, "THIN"),
         ("RB", "UNKNOWN to P4"): (0, "THIN"),
         ("WR_TE", "G5 to P4"): (1, "THIN"),
     }
@@ -301,7 +315,7 @@ def check_readiness(rows):
     }
     assert seasons == {"2022": 2, "2023": 1, "2024": 1}
     [program] = [r for r in rows if r["section"] == "4 program"]
-    assert (program["usable_transfers"], program["distinct_players"]) == (6, 5)
+    assert (program["usable_transfers"], program["distinct_players"]) == (7, 6)
     assert (program["teams_ready"], program["verdict"]) == (0, "STOP")
 
 

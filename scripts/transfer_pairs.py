@@ -176,7 +176,13 @@ player_seasons AS (
         e.success_rate,
         w.wepa,
         r.athlete_id IS NOT NULL AS on_roster,
-        COALESCE(r.position_group, s.position_group) AS position_group,
+        -- Roster first; stats fills an unknown. Known sources that differ conflict.
+        CASE
+            WHEN r.position_group = 'CONFLICT'
+                OR s.position_group = 'CONFLICT'
+                OR r.position_group <> s.position_group THEN 'CONFLICT'
+            ELSE COALESCE(r.position_group, s.position_group)
+        END AS position_group,
         COUNT(*) OVER (
             PARTITION BY e.season, e.athlete_id, e.play_category
         ) AS team_count

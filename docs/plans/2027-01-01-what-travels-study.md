@@ -32,6 +32,10 @@ The same CFBD athlete ID, in the same role, in two consecutive seasons, at two d
 season must be for one team, with the minimum plays, a confirmed position and a known level. Positions
 that disagree are not confirmed, whether between the two seasons or between duplicate rows for one season.
 
+For each season, the roster position is used first, and the stats position fills in when the roster position
+is unknown (missing, blank, `?` or `ATH`). A known roster position and a known stats position that disagree
+make the position a conflict, as do duplicate stats rows or duplicate roster rows that disagree.
+
 | Group | Role | Low | Minimum | High | Decides the verdict? |
 |---|---|---|---|---|---|
 | QB | Dropbacks | 100 | **150** | 250 | Yes |

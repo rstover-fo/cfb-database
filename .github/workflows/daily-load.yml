@@ -4,7 +4,9 @@ name: Daily Season Load
 run-name: ${{ inputs.season && format('Daily Season Load (season {0})', inputs.season) || 'Daily Season Load' }}
 
 # Loads the current season from the CFBD API, refreshes marts, and verifies
-# the load. Runs year-round: portal windows (Jan/Apr), signing days (Dec/Feb),
+# the load. A failed mart or source leaves the independent stages running and
+# still fails the run (docs/warehouse-operations.md, "Daily load failure
+# isolation"). Runs year-round: portal windows (Jan/Apr), signing days (Dec/Feb),
 # the NFL draft (Apr), and the coaching carousel all mutate off-season data.
 #
 # Requires repo secrets:
@@ -86,6 +88,13 @@ jobs:
     if: ${{ !cancelled() && needs.guard.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      # The marts the compute steps read. tests/test_daily_load_workflow.py fails
+      # if a compute script reads a mart that is not listed here.
+      COMPUTE_INPUT_MARTS: marts.play_epa,marts.returning_production,marts.team_wepa_season
+    outputs:
+      # Recaps are written once, so they need every source and the compute inputs.
+      recaps_ready: ${{ steps.load_season.outcome == 'success' && steps.compute_gate.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -110,7 +119,9 @@ jobs:
           key: cfbd-tolerated-streaks-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             cfbd-tolerated-streaks-
-      - name: Load season data (includes mart refresh)
+      - name: Load season data
+        id: load_season
+        continue-on-error: true # "Report failed load stages" restores the failure
         # Hardening (PR #75 review finding C): route the workflow_dispatch
         # `season` input through a step-level env: var
         # instead of interpolating ${{ inputs.season }} directly into
@@ -122,9 +133,9 @@ jobs:
           TOLERATED_STREAK_FILE: ${{ github.workspace }}/.tolerated-streaks.json
         run: |
           if [ -n "$SEASON_INPUT" ]; then
-            python scripts/load_season.py --season "$SEASON_INPUT" --weekly
+            python scripts/load_season.py --season "$SEASON_INPUT" --weekly --skip-refresh
           else
-            python scripts/load_season.py --weekly --tolerate-aggregate-timeouts
+            python scripts/load_season.py --weekly --tolerate-aggregate-timeouts --skip-refresh
           fi
       - name: Save tolerated-timeout streak state
         if: always()
@@ -132,6 +143,35 @@ jobs:
         with:
           path: .tolerated-streaks.json
           key: cfbd-tolerated-streaks-${{ github.run_id }}-${{ github.run_attempt }}
+      # One mart per call, so a later step can skip exactly the ones that
+      # succeeded. None of the three depends on another.
+      - name: Refresh compute-input marts
+        id: compute_inputs
+        continue-on-error: true # "Report failed load stages" restores the failure
+        run: |
+          refreshed=()
+          status=0
+          for mart in ${COMPUTE_INPUT_MARTS//,/ }; do
+            if python scripts/refresh_marts.py --views "$mart"; then
+              refreshed+=("$mart")
+            else
+              status=1
+            fi
+          done
+          (IFS=,; echo "refreshed=${refreshed[*]}") >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Require compute inputs
+        id: compute_gate
+        env:
+          COMPUTE_READY: ${{ steps.load_season.outputs.compute_ready }}
+          SOURCE_STATUS: ${{ steps.load_season.outputs.source_status }}
+          INPUT_MARTS_OUTCOME: ${{ steps.compute_inputs.outcome }}
+        run: |
+          echo "Source status: $SOURCE_STATUS"
+          if [ "$COMPUTE_READY" != "true" ] || [ "$INPUT_MARTS_OUTCOME" != "success" ]; then
+            echo "::error::Compute skipped: compute_ready=${COMPUTE_READY:-missing}, input marts=$INPUT_MARTS_OUTCOME"
+            exit 1
+          fi
       - name: Update house Elo
         run: python scripts/compute_house_elo.py --incremental
       - name: Refit adjusted EPA
@@ -171,8 +211,26 @@ jobs:
       # append-only per day, which is the drift history the table exists for.
       - name: Backtest season projections
         run: python scripts/backtest_preseason.py
-      - name: Refresh Tier 2 + Tier 3 marts
-        run: python scripts/refresh_marts.py --views marts.house_elo,marts.house_elo_game,marts.team_adjusted_epa,marts.epa_crossvalidation,marts.scored_matchup_edges,marts.prediction_accuracy,marts.team_week_features,marts.adjusted_epa_week
+      - name: Refresh remaining marts
+        # Also runs after a failed load or compute step: independent marts still
+        # need their new rows.
+        if: ${{ !cancelled() && (steps.load_season.outcome == 'success' || steps.load_season.outcome == 'failure') }}
+        env:
+          REFRESHED_INPUTS: ${{ steps.compute_inputs.outputs.refreshed }}
+        run: |
+          if [ -n "$REFRESHED_INPUTS" ]; then
+            python scripts/refresh_marts.py --exclude "$REFRESHED_INPUTS"
+          else
+            python scripts/refresh_marts.py
+          fi
+      - name: Report failed load stages
+        if: ${{ !cancelled() && (steps.load_season.outcome == 'failure' || steps.compute_inputs.outcome == 'failure') }}
+        env:
+          LOAD_OUTCOME: ${{ steps.load_season.outcome }}
+          INPUT_MARTS_OUTCOME: ${{ steps.compute_inputs.outcome }}
+        run: |
+          echo "::error::Ingestion: $LOAD_OUTCOME; compute-input marts: $INPUT_MARTS_OUTCOME"
+          exit 1
       - name: Open or update failure issue
         if: failure()
         uses: actions/github-script@v7
@@ -206,13 +264,16 @@ jobs:
   flat_files:
     name: Load flat-file sources
     needs: load
+    # Skip when the guard skipped the load (the dispatched run covers it).
+    if: ${{ !cancelled() && needs.load.result != 'skipped' }}
     uses: ./.github/workflows/flat-files.yml
     secrets:
       SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
 
   verify:
     name: Verify daily load
-    needs: flat_files
+    needs: [load, flat_files]
+    if: ${{ !cancelled() && needs.load.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -263,10 +324,22 @@ jobs:
                 body,
               });
             }
+      - name: Close recovered failure issue
+        # The load and verify jobs share this issue, so it closes only when both
+        # pass. Neither a manual season run nor a branch run proves the
+        # unattended run recovered.
+        if: ${{ success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') && needs.load.result == 'success' && !inputs.season }}
+        continue-on-error: true # a GitHub API error must not fail a good run
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const close = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/close_failure_issue.js`);
+            await close({ github, context, title: "Daily season load failing" });
 
   recaps:
     name: Generate nightly game recaps
-    needs: verify
+    needs: [load, verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.load.outputs.recaps_ready == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -319,3 +392,11 @@ jobs:
                 body,
               });
             }
+      - name: Close recovered failure issue
+        if: ${{ success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') && !inputs.recap_limit }}
+        continue-on-error: true # a GitHub API error must not fail a good run
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const close = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/close_failure_issue.js`);
+            await close({ github, context, title: "Nightly recap generation failing" });

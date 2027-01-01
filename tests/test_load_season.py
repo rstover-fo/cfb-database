@@ -16,6 +16,7 @@ from scripts.load_season import (
     PRESEASON_INPUT_SOURCES,
     PRESEASON_STATS_RESOURCES,
     SOURCE_ORDER,
+    _write_github_outputs,
     apply_aggregate_timeout_tolerance,
     load_season,
     load_tolerated_streak_state,
@@ -1626,11 +1627,7 @@ class TestWorkflowYaml:
         prefix = restore["with"]["restore-keys"].strip().splitlines()[0].strip()
         assert save["with"]["key"].startswith(prefix)
 
-        load_step = next(
-            s
-            for s in load_job["steps"]
-            if s.get("name") == "Load season data (includes mart refresh)"
-        )
+        load_step = next(s for s in load_job["steps"] if s.get("name") == "Load season data")
         assert load_step["env"]["TOLERATED_STREAK_FILE"].endswith("/.tolerated-streaks.json")
         run_script = load_step["run"]
         assert run_script.count("--tolerate-aggregate-timeouts") == 1
@@ -1707,3 +1704,53 @@ class TestPlayerSuccessGameSkipSurfacesInTheRunSummary:
         step_summary = summary_path.read_text()
         assert "player_success_game week(s) skipped" in step_summary
         assert "2026 regular week 3" in step_summary
+
+
+def _loaded(**overrides: str) -> dict:
+    statuses = {"games": "ok", "plays": "ok", "stats": "ok", **overrides}
+    return {"results": {name: {"status": status} for name, status in statuses.items()}}
+
+
+@pytest.mark.parametrize(
+    ("summary", "ready"),
+    [
+        (_loaded(), "true"),
+        (_loaded(ratings="error"), "true"),
+        (_loaded(games_upcoming="error"), "true"),
+        (_loaded(plays="error"), "false"),
+        ({"results": {"games": {"status": "ok"}}, "skipped_final": ["plays", "stats"]}, "true"),
+        ({"results": {"games": {"status": "ok"}, "plays": {"status": "ok"}}}, "false"),
+        ({"error": "Unknown sources"}, "false"),
+    ],
+)
+def test_github_outputs_compute_ready(monkeypatch, tmp_path, summary, ready):
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+    _write_github_outputs(summary)
+
+    assert f"compute_ready={ready}" in output.read_text().splitlines()
+
+
+def test_github_outputs_report_source_status_without_the_mart_refresh(monkeypatch, tmp_path):
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    summary = _loaded(ratings="error", _mart_refresh="partial")
+    summary["skipped_final"] = ["draft"]
+
+    _write_github_outputs(summary)
+
+    line = output.read_text().splitlines()[0]
+    assert json.loads(line.removeprefix("source_status=")) == {
+        "games": "ok",
+        "plays": "ok",
+        "stats": "ok",
+        "ratings": "error",
+        "draft": "skipped_final",
+    }
+
+
+def test_github_outputs_are_a_noop_outside_actions(monkeypatch):
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    _write_github_outputs(_loaded())

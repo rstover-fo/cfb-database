@@ -59,7 +59,12 @@ class RefreshGraph:
         views: Iterable[str] | None = None,
         changed: Iterable[str] | None = None,
         schema: str | None = None,
+        exclude: Iterable[str] | None = None,
     ) -> RefreshPlan:
+        """Select assets, drop ``exclude`` from the selection, then order them.
+
+        An excluded asset is assumed current, so its descendants stay selected.
+        """
         if views is not None and changed is not None:
             raise ValueError("--views and --changed cannot be combined")
         roots = tuple(dict.fromkeys(changed)) if changed is not None else ()
@@ -87,6 +92,14 @@ class RefreshGraph:
             selected = {
                 name for name in self.assets if schema is None or name.startswith(schema + ".")
             }
+        if exclude is not None:
+            excluded = set(exclude)
+            unknown = excluded - self.assets.keys()
+            if unknown:
+                raise ValueError(f"unknown excluded views: {sorted(unknown)}")
+            if not excluded:
+                raise ValueError("--exclude requires at least one view")
+            selected -= excluded
         # Subset planning considers transitive dependencies, not only direct
         # edges; an unselected intermediate view must not reverse their order.
         pending = {name: set(self.ancestors(name)).intersection(selected) for name in selected}

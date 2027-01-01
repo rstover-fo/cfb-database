@@ -548,6 +548,26 @@ def test_cli_timeout_defaults_reach_refresh_marts(monkeypatch):
     assert exit_info.value.code == 0
     assert captured["statement_timeout_seconds"] == 2700
     assert captured["lock_timeout_seconds"] == 300
+    assert captured["exclude"] is None
+
+
+def test_cli_exclude_reaches_refresh_marts(monkeypatch):
+    captured = {}
+
+    def fake_refresh(**kwargs):
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(runner, "refresh_marts", fake_refresh)
+    monkeypatch.setattr(
+        "sys.argv", ["refresh_marts.py", "--exclude", "marts.play_epa, marts.team_wepa_season"]
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        runner.main()
+
+    assert exit_info.value.code == 0
+    assert captured["exclude"] == ["marts.play_epa", "marts.team_wepa_season"]
 
 
 @pytest.mark.parametrize(

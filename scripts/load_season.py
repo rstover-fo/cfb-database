@@ -319,6 +319,9 @@ RESOURCE_ALIASES = {"stats": {"returning_production": "player_returning"}}
 # else in SOURCE_ORDER stays critical.
 NON_CRITICAL_SOURCES = frozenset({"passing", "passing_season", "rushing"})
 
+# Sources the daily compute steps cannot run without (see daily-load.yml).
+COMPUTE_CRITICAL_SOURCES = ("games", "plays", "stats")
+
 
 def resolve_resource_names(source: str, names: list[str]) -> list[str]:
     """Map warehouse-facing aliases onto dlt resource names."""
@@ -751,6 +754,30 @@ def _append_github_step_summary_failures(results: dict) -> None:
             fh.write("".join(lines))
     except OSError as e:
         logger.warning("Could not write GITHUB_STEP_SUMMARY failure detail (%s); continuing", e)
+
+
+def _write_github_outputs(summary: dict) -> None:
+    """Tell later workflow steps which sources loaded. No-op outside Actions.
+
+    ``compute_ready`` is true only when every compute-critical source loaded or
+    was skipped because the season is finished. A missing source is not ready.
+    """
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    status = {
+        name: res["status"]
+        for name, res in summary.get("results", {}).items()
+        if name != "_mart_refresh"
+    }
+    status.update(dict.fromkeys(summary.get("skipped_final", []), "skipped_final"))
+    ready = all(status.get(src) in ("ok", "skipped_final") for src in COMPUTE_CRITICAL_SOURCES)
+    try:
+        with open(path, "a", encoding="utf-8") as output:
+            output.write(f"source_status={json.dumps(status, separators=(',', ':'))}\n")
+            output.write(f"compute_ready={'true' if ready else 'false'}\n")
+    except OSError as e:
+        logger.warning("Could not write GITHUB_OUTPUT (%s); compute will be skipped", e)
 
 
 def load_season(
@@ -1227,6 +1254,8 @@ def main() -> None:
         )
         if operation and (summary.get("error") or summary.get("errors", 0)):
             operation.outcome = "failed"
+
+    _write_github_outputs(summary)
 
     # Validation failures return {"error": str} (singular) before any source
     # runs; per-source failures count up {"errors": int} via _count_failures,

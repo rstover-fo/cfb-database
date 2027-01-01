@@ -90,6 +90,11 @@
       "id": "warehouse.f14.075",
       "path": "src/schemas/migrations/075_reviewed_game_exclusions.sql",
       "kind": "immutable"
+    },
+    {
+      "id": "warehouse.access.086",
+      "path": "src/schemas/migrations/086_analyst_query_definer.sql",
+      "kind": "immutable"
     }
   ]
 }

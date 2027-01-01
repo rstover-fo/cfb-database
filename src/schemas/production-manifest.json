@@ -49,6 +49,11 @@
       "id": "warehouse.api.085",
       "path": "src/schemas/migrations/085_cfp_bracket_api.sql",
       "kind": "immutable"
+    },
+    {
+      "id": "warehouse.access.086",
+      "kind": "immutable",
+      "path": "src/schemas/migrations/086_analyst_query_definer.sql"
     }
   ],
   "version": 1

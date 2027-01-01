@@ -15,6 +15,19 @@ Last updated: 2027-01-01
 
 ## Recent Contract Changes
 
+- **2027-01-01 — `public.run_analyst_query` runs as a dedicated owner role
+  (prepared, not deployed).** Migration `086_analyst_query_definer.sql` makes the
+  RPC `SECURITY DEFINER`, owned by the new NOLOGIN role `analyst_query_owner`,
+  because the previous definition did not keep caller-supplied SQL confined to
+  the analyst role's privileges. The signature, result shape, 200-row cap,
+  `anon`/`authenticated`/`service_role` EXECUTE grants and direct `api` access
+  are unchanged. Consumer-visible differences: `current_user` inside a query is
+  `analyst_query_owner` (it reads what `analyst_ro` reads); settings changed by a
+  query do not persist; the caller's role is restored after each call, though the
+  transaction stays read-only; and `analyst_ro` no longer has EXECUTE.
+  `012_run_analyst_query.sql` is a stub that raises. The post-deploy health check
+  is `src/schemas/public/validation_run_analyst_query.sql`.
+
 - **2027-01-01 — College Football Playoff views (prepared, not deployed).**
   Migration `085_cfp_bracket_api.sql` adds `api.cfp_bracket` (one row per
   season and matchup) and `api.cfp_participants` (one row per season and team),
@@ -517,7 +530,7 @@ Last updated: 2027-01-01
   (migration 043) materializes the Monte Carlo composition; this view exposes
   the latest snapshot per `(season, team, model_version)`.
   **This is the only way downstream consumers can reach projections at all:**
-  `public.run_analyst_query` drops to `analyst_ro`, which holds grants on the
+  `public.run_analyst_query` reads with `analyst_ro`'s access, which covers the
   `api` schema and deliberately nothing else, so a direct query against
   `predictions.season_projections` returns *permission denied for schema
   predictions* by design.
@@ -1141,7 +1154,7 @@ Server-side functions callable via `supabase.rpc()`.
 | `get_data_freshness` | `public` | `()` | Legacy six-column maintenance heuristic for 24 tracked tables; vacuum/analyze activity does not prove publication freshness. Existing cfb-app/MCP contract preserved. |
 | `get_asset_freshness` | `public` | `()` | **Prepared, not deployed.** Query-time publication evidence for the two source-wide house Elo assets; see the contract below. |
 | `get_source_freshness` | `public` | `(p_season bigint)` | **Prepared, not deployed.** Exactly four SDV source/season rows with current publication evidence, nullable freshness policy and separate failure diagnostics. |
-| `run_analyst_query` | `public` | `(query_sql text)` | Guarded free-form read-only SQL for the cfb-app MCP `run_sql` tool (added 2026-07-22). Single SELECT/WITH statement only; executes as the `analyst_ro` role (SELECT on `api` schema only, read-only transaction); rows hard-capped at 200; returns a `jsonb` array. Timeout is enforced by the calling role's Supabase statement_timeout, not in-function. Defined in `src/schemas/public/012_run_analyst_query.sql`. |
+| `run_analyst_query` | `public` | `(query_sql text)` | Guarded free-form read-only SQL for the cfb-app MCP `run_sql` tool (added 2026-07-22). Single SELECT/WITH statement only; `SECURITY DEFINER`, executes as `analyst_query_owner`, which inherits `analyst_ro` (SELECT on `api` schema only), in a read-only transaction (migration 086, **prepared, not deployed**); rows hard-capped at 200; returns a `jsonb` array. Timeout is enforced by the calling role's Supabase statement_timeout, not in-function. Defined in `src/schemas/migrations/086_analyst_query_definer.sql`. |
 
 ### Receipt freshness compatibility (prepared, not deployed)
 

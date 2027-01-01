@@ -299,7 +299,7 @@ def check_availability_archive(cur, season: int, report: Report) -> None:
 
 
 def check_fitted_coverage(cur, report: Report) -> None:
-    """fitted_v1 must have a prediction for (nearly) every pending game.
+    """fitted_v1 must have a forecast for (nearly) every forecastable pending game.
 
     Independent of score_fitted.py's own gate on purpose: that gate only fires
     when the scoring step actually runs, and the failure this guards against --
@@ -307,6 +307,11 @@ def check_fitted_coverage(cur, report: Report) -> None:
     exit-0 there for six months. Checking it from the post-load verifier means
     the shortfall surfaces even if the scoring step is skipped, reordered, or
     silently no-ops again.
+
+    A game is covered only by a published forecast stamped strictly before its
+    kickoff. Only forecastable games (kickoff unknown or still ahead) are gated:
+    a pending game that has already kicked off can never get such a forecast,
+    so an uncovered one is reported as a separate fitted_missed_forecast WARN.
 
     Season-independent (the pending window spans whatever seasons have
     schedules), so it takes no season argument.
@@ -324,32 +329,64 @@ def check_fitted_coverage(cur, report: Report) -> None:
             FROM core.games g
             WHERE {PENDING_GAMES_WHERE}
         )
-        SELECT p.season, COUNT(*),
-               SUM(CASE WHEN EXISTS (
+        SELECT p.season, p.id,
+               (p.start_date IS NULL OR p.start_date > CURRENT_TIMESTAMP),
+               EXISTS (
                    SELECT 1 FROM predictions.game_predictions gp
                    WHERE gp.game_id = p.id
                      AND gp.model_version = 'fitted_v1'
                      AND gp.evaluation_mode = 'published_forecast'
                      AND gp.published_at IS NOT NULL
                      AND (p.start_date IS NULL OR gp.published_at < p.start_date)
-               ) THEN 1 ELSE 0 END)
+               )
         FROM pending p
-        GROUP BY p.season
-        ORDER BY p.season
+        ORDER BY p.season, p.id
         """
     )
-    counts = cur.fetchall()
-    if not counts:
+    rows = cur.fetchall()
+    if not rows:
         report.record(PASS, "fitted_coverage", "no canonical pending games")
-    for season, n_pending, n_scored in counts:
-        n_pending, n_scored = int(n_pending), int(n_scored)
-        ok, coverage = coverage_verdict(n_pending, n_scored)
-        report.record(
-            PASS if ok else FAIL,
-            "fitted_coverage",
-            f"season={season}: fitted_v1 covers {n_scored}/{n_pending} pending game(s) "
-            f"({coverage:.1%}, threshold {MIN_UPCOMING_COVERAGE:.0%})",
-        )
+
+    seasons: dict = {}
+    for season, game_id, forecastable, covered in rows:
+        seasons.setdefault(season, []).append((game_id, bool(forecastable), bool(covered)))
+
+    for season, games in seasons.items():
+        upcoming = [(game_id, covered) for game_id, forecastable, covered in games if forecastable]
+        if upcoming:
+            uncovered = [game_id for game_id, covered in upcoming if not covered]
+            n_scored = len(upcoming) - len(uncovered)
+            ok, coverage = coverage_verdict(len(upcoming), n_scored)
+            detail = (
+                f"season={season}: fitted_v1 covers {n_scored}/{len(upcoming)} pending game(s) "
+                f"before kickoff ({coverage:.1%}, threshold {MIN_UPCOMING_COVERAGE:.0%})"
+            )
+            if not ok:
+                detail += f"; uncovered game ids: {_sample_ids(uncovered)}"
+            report.record(PASS if ok else FAIL, "fitted_coverage", detail)
+        else:
+            report.record(
+                PASS, "fitted_coverage", f"season={season}: no pending games before kickoff"
+            )
+
+        missed = [
+            game_id for game_id, forecastable, covered in games if not (forecastable or covered)
+        ]
+        if missed:
+            report.record(
+                WARN,
+                "fitted_missed_forecast",
+                f"season={season}: {len(missed)} uncompleted game(s) kicked off without a "
+                f"fitted_v1 forecast; a pre-kickoff forecast is no longer possible "
+                f"(game ids: {_sample_ids(missed)})",
+            )
+
+
+def _sample_ids(game_ids: list, limit: int = 10) -> str:
+    """Render up to `limit` game ids, saying how many more were left out."""
+    shown = ", ".join(str(game_id) for game_id in game_ids[:limit])
+    extra = len(game_ids) - limit
+    return f"{shown} (+{extra} more)" if extra > 0 else shown
 
 
 # How old the newest predictions.model_backtest row may be before the honesty

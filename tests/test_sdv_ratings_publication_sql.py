@@ -15,6 +15,7 @@ from psycopg2 import sql
 from psycopg2.extensions import parse_dsn
 
 from tests.test_asset_freshness_sql import freshness_db as _freshness_db  # noqa: F401
+from tests.test_asset_publication_sql import EXCLUSIONS_MIGRATION
 from tests.test_asset_publication_sql import publication_args as elo_publication_args
 from tests.test_asset_publication_sql import publication_db as _publication_db  # noqa: F401
 from tests.test_asset_publication_sql import publish as publish_elo
@@ -84,6 +85,7 @@ def sdv_db(request):
     conn, target = request.getfixturevalue("_generation_db")
     query(conn, SOURCE_OBJECTS)
     query(conn, MIGRATION.read_text())
+    query(conn, EXCLUSIONS_MIGRATION.read_text())
     return conn, target
 
 

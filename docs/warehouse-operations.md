@@ -496,6 +496,23 @@ results with known dates, and no future or unresolved contests. The former 99%
 tolerance is removed. Unknown or old unresolved records stay open until
 reconciled; only reviewed cancellation IDs are terminal without results.
 
+`scripts/verify_load.py` watches the close date with the same classifier
+(`season_finality`). From one month before it (January 1 for a February 1 close)
+the check WARNs and names the games that would block the season; games not yet
+played or within 48 hours of kickoff are only waiting. From one week after it
+(February 8) a season that is still not final FAILs the daily load. This also
+applies to `--season <old year>`. To clear a blocker, add a sourced entry to
+`VERIFIED_GAME_RESULTS` (`game_results.py`) or to `CANCELLED_GAME_IDS` /
+`SUPERSEDED_GAME_REPLACEMENTS` (`game_identity.py`). The loader decides finality
+before it loads games, so merge a result correction early enough for one daily
+run to store it before the close date.
+
+The Elo publication functions restate the cancelled and superseded lists, so a
+new entry in either also needs a migration (the latest is 075, applied to
+production with `scripts/run_migrations.py --file`). From merge until it is
+applied, `--full --publish-receipts` is refused and the
+[catalog drift check](#catalog-drift-check) reports both functions.
+
 The unattended finalized-season path still fetches `/games` with a schedule-only
 load. Explicit `--season`, `--sources`, and `--no-skip-final` requests retain full
 loading behavior. A newly discovered unfinished game reopens the next lifecycle

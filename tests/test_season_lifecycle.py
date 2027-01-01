@@ -2,11 +2,14 @@
 
 from datetime import UTC, datetime
 
+import pytest
+
 from src.pipelines.season_lifecycle import (
     SeasonResolutions,
     classify_season,
     season_close_floor,
     season_is_final,
+    unresolved_reason,
 )
 
 
@@ -361,3 +364,21 @@ def test_database_wrapper_uses_shared_classifier_contract():
     query, params = conn.cursor_instance.executed
     assert "FROM core.games" in query
     assert params == (2025,)
+
+
+@pytest.mark.parametrize(
+    "changes,reason",
+    [
+        ({}, None),
+        ({"season_type": "spring_postseason"}, None),
+        ({"season_type": "preseason", "start_date": None}, "unknown season type"),
+        ({"start_date": None}, "no kickoff date"),
+        ({"start_date": datetime(2026, 3, 1, tzinfo=UTC)}, "kickoff in the future"),
+        ({"completed": False}, "not marked completed"),
+        ({"away_points": None}, "completed without a score"),
+        ({"home_points": 0, "away_points": 0}, None),
+    ],
+)
+def test_unresolved_reason_names_what_keeps_a_game_open(changes, reason):
+    assert unresolved_reason(_game(1, **changes), _as_of()) == reason
+    assert unresolved_reason(_game(1, **changes), _as_of().replace(tzinfo=None)) == reason

@@ -89,3 +89,46 @@ def test_games_resource_rejects_reviewed_payload_with_stale_supplied_season():
 
     assert raw_game == _taylor_game(season=2023)
     client.close.assert_called_once()
+
+
+# (game_id, home_id, away_id, home points, away points, CFBD scores, CFBD completed)
+REVIEWED_2026_RESULTS = [
+    (401873229, 2508, 134423, 47, 13, (None, None), True),
+    (401907219, 2402, 134087, 89, 12, (None, None), True),
+    (401908370, 241, 134087, 93, 20, (None, None), True),
+    (401908553, 101442, 134087, 29, 0, (None, None), True),
+    (401906186, 134000, 101784, 3, 62, (3, 62), False),
+    (401908248, 512, 6845, 52, 0, (52, 0), False),
+    (401908293, 630, 2758, 17, 37, (None, None), False),
+    (401908279, 2347, 2194, 50, 36, (50, 36), False),
+    (401908321, 102626, 2371, 22, 38, (22, 38), False),
+    (401908288, 2904, 2810, 0, 52, (0, 52), False),
+    (401915933, 2324, 196, 10, 59, (10, 59), False),
+    (401906617, 134001, 122774, 27, 20, (27, 20), False),
+]
+
+
+@pytest.mark.parametrize(
+    "game_id,home_id,away_id,home,away,scores,completed", REVIEWED_2026_RESULTS
+)
+def test_reviewed_2026_result_completes_the_cfbd_row(
+    game_id, home_id, away_id, home, away, scores, completed
+):
+    raw = {
+        "id": game_id,
+        "season": 2026,
+        "homeId": home_id,
+        "awayId": away_id,
+        "homePoints": scores[0],
+        "awayPoints": scores[1],
+        "completed": completed,
+    }
+
+    corrected = apply_verified_result_correction(raw)
+
+    assert corrected == raw | {"homePoints": home, "awayPoints": away, "completed": True}
+    assert apply_verified_result_correction(corrected) == corrected
+    with pytest.raises(ValueError, match="conflicts"):
+        apply_verified_result_correction(raw | {"homePoints": home + 1})
+    with pytest.raises(ValueError, match="mismatching"):
+        apply_verified_result_correction(raw | {"homeId": away_id, "awayId": home_id})

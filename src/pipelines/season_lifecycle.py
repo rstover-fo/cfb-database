@@ -108,6 +108,28 @@ def _closure_season_type(row: Mapping) -> str:
     return _CLOSURE_SEASON_TYPE_ALIASES.get(raw_type, raw_type)
 
 
+def unresolved_reason(row: Mapping, observed_at: datetime) -> str | None:
+    """Why a canonical game keeps its season open at ``observed_at``, if it does.
+
+    Shared by the loader and ``scripts/verify_load.py`` so both agree on what
+    "unresolved" means. Reviewed identities and ignored season types (all-star,
+    exhibition) must already be filtered out.
+    """
+
+    if _closure_season_type(row) not in _CLOSURE_SEASON_TYPES:
+        return "unknown season type"
+    start_date = row.get("start_date")
+    if start_date is None:
+        return "no kickoff date"
+    if _as_utc(start_date) > _as_utc(observed_at):
+        return "kickoff in the future"
+    if not row.get("completed"):
+        return "not marked completed"
+    if row.get("home_points") is None or row.get("away_points") is None:
+        return "completed without a score"
+    return None
+
+
 def classify_season(
     rows: Iterable[Mapping],
     season: int,
@@ -187,23 +209,9 @@ def classify_season(
             completed,
         )
 
-    unresolved: list[int] = []
-    for row in closure_rows:
-        game_id = int(row["game_id"])
-        start_date = row.get("start_date")
-        if start_date is None:
-            unresolved.append(game_id)
-            continue
-        kickoff = _as_utc(start_date)
-        if kickoff > observed_at:
-            unresolved.append(game_id)
-            continue
-        if not row.get("completed"):
-            unresolved.append(game_id)
-            continue
-        if row.get("home_points") is None or row.get("away_points") is None:
-            unresolved.append(game_id)
-
+    unresolved = [
+        int(row["game_id"]) for row in closure_rows if unresolved_reason(row, observed_at)
+    ]
     if unresolved:
         ids = tuple(sorted(set(unresolved)))
         sample = ", ".join(map(str, ids[:10]))
@@ -234,13 +242,19 @@ _SEASON_GAMES_QUERY = """
 """
 
 
+def fetch_season_games(cur, season: int) -> list[dict]:
+    """Every stored ``core.games`` row for ``season``, as the classifier reads it."""
+
+    cur.execute(_SEASON_GAMES_QUERY, (season,))
+    columns = [description[0] for description in cur.description]
+    return [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
+
+
 def season_is_final(conn, season: int, *, as_of: datetime | date | None = None) -> bool:
     """Return whether ``season`` is conservatively safe to treat as final."""
 
     with conn.cursor() as cur:
-        cur.execute(_SEASON_GAMES_QUERY, (season,))
-        columns = [description[0] for description in cur.description]
-        rows = [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
+        rows = fetch_season_games(cur, season)
     lifecycle = classify_season(rows, season, as_of=as_of)
     if not lifecycle.is_final:
         logger.info("Season %d is not final: %s", season, lifecycle.reason)

@@ -18,6 +18,18 @@ SUPERSEDED_GAME_REPLACEMENTS = {
     # Worcester–Framingham played November 11; the November 12 stub did not.
     # https://worcester.prestosports.com/sports/fball/2023-24/bios/sturgis_turnbull_qc2l?view=gamelog
     401552884: 401612659,
+    # Kean at TCNJ was played once, November 13, 17-7 TCNJ. The original keeps a
+    # midnight placeholder kickoff and no score.
+    # https://tcnjathletics.com/sports/football/schedule/2026
+    # https://keanathletics.com/sports/football/schedule/2026
+    # https://tcnjathletics.com/news/2026/11/13/morrell-football-run-past-kean-on-senior-night.aspx
+    # https://www.espn.com/college-football/game/_/gameId/401908984/
+    401873412: 401908984,
+    # Ferrum at Concord was played November 14, Concord 38-17; the November 24
+    # row has no score.
+    # https://ferrumpanthers.com/sports/football/stats/2026/concord-university/boxscore/7805
+    # https://ferrumpanthers.com/news/2026/11/14/mountain-lions-pull-away-top-ferrum-in-football-finale.aspx
+    401908999: 401907595,
 }
 # Alderson Broaddus suspended athletics before the 2023 season. These retained
 # provider schedule rows never became contests. The conference confirmed the

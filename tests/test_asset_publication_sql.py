@@ -22,7 +22,15 @@ MIGRATIONS = [
     ROOT / "src/schemas/migrations/067_cfbd_transport_admission.sql",
     ROOT / "src/schemas/migrations/068_asset_publication_receipts.sql",
 ]
+# Restates the reviewed game lists inside the Elo functions. Re-apply it after
+# any migration that redefines them (068, 071).
+EXCLUSIONS_MIGRATION = ROOT / "src/schemas/migrations/075_reviewed_game_exclusions.sql"
 EXCLUDED_GAME_IDS = sorted(set(CANCELLED_GAME_IDS) | set(SUPERSEDED_GAME_REPLACEMENTS))
+# The list written into 068 and 071, before 075.
+PRE_075_EXCLUDED_GAME_IDS = [
+    401540999, 401545766, 401545768, 401545773, 401545780, 401545781, 401549719,
+    401550299, 401552878, 401552884, 401640992, 401833535, 401866625,
+]  # fmt: skip
 
 SETUP = """
 DO $roles$ BEGIN
@@ -159,15 +167,21 @@ CREATE UNIQUE INDEX house_elo_game_mart_key ON marts.house_elo_game(game_id);
 """
 
 
-@pytest.fixture
-def publication_db(request):
-    conn, target = request.getfixturevalue("_warehouse_db")
+def install_pre_075(conn):
     query(conn, SETUP)
     query(conn, MIGRATIONS[0].read_text())
     query(conn, MIGRATIONS[1].read_text())
     query(conn, HOUSE_ELO_OBJECTS)
     query(conn, MIGRATIONS[2].read_text())
     query(conn, MIGRATIONS[2].read_text())
+
+
+@pytest.fixture
+def publication_db(request):
+    conn, target = request.getfixturevalue("_warehouse_db")
+    install_pre_075(conn)
+    query(conn, EXCLUSIONS_MIGRATION.read_text())
+    query(conn, EXCLUSIONS_MIGRATION.read_text())
     return conn, target
 
 
@@ -648,6 +662,45 @@ def test_exact_replay_does_not_repoint_after_a_newer_publication(publication_db)
         ("marts.house_elo_game", second_result[1]),
     ]
     assert query(conn, "SELECT count(*) FROM meta.asset_receipts") == [(4,)]
+
+
+def test_pre_075_publication_replays_after_the_exclusion_list_changes(request):
+    conn, _ = request.getfixturevalue("_warehouse_db")
+    install_pre_075(conn)
+    original = (*publication_args(conn)[:-1], PRE_075_EXCLUDED_GAME_IDS)
+    first_result = publish(conn, original)
+    query(conn, EXCLUSIONS_MIGRATION.read_text())
+    before = current_snapshot(conn)
+
+    assert publish(conn, original) == (*first_result[:2], True, 1, 1)
+    assert current_snapshot(conn) == before
+
+    fresh = publication_args(conn, expected=state(conn), postgame=1524.0)
+    stale = (*fresh[:-1], PRE_075_EXCLUDED_GAME_IDS)
+    rejected = [
+        # Same IDs with the current list: the recorded digest covers the old one.
+        ((*original[:-1], EXCLUDED_GAME_IDS), "different publication context"),
+        ((*original[:-1], None), "publication context is invalid"),
+        (stale, "publication context is invalid"),
+        # Only one of the two generation IDs has a receipt.
+        ((original[0], original[1], *stale[2:]), "different publication context"),
+        ((original[0], stale[1], original[2], *stale[3:]), "different publication context"),
+    ]
+    for args, message in rejected:
+        with pytest.raises(psycopg2.errors.InvalidParameterValue, match=message):
+            publish(conn, args)
+        conn.rollback()
+        assert current_snapshot(conn) == before
+
+    second_result = publish(conn, fresh)
+    assert second_result[2] is False
+    after = current_snapshot(conn)
+    assert publish(conn, original) == (*first_result[:2], True, 1, 1)
+    assert current_snapshot(conn) == after
+    assert query(
+        conn,
+        "SELECT generation_id FROM meta.asset_current_generations ORDER BY asset_key",
+    ) == [(second_result[0],), (second_result[1],)]
 
 
 def test_legacy_dml_invalidates_dependents_and_refresh_invalidates_the_mart(publication_db):

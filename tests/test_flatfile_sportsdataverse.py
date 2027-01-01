@@ -18,10 +18,37 @@ pytest.importorskip("pyarrow", reason="flatfiles extra not installed")
 import pyarrow as pa
 import pyarrow.parquet
 
+from src.pipelines.config.source_publication_assets import SDV_RATINGS_PUBLICATION
 from src.pipelines.sources.flat_files import ParseContext, ParserStructureError
 from src.pipelines.sources.flatfile_parsers import sportsdataverse
+from src.pipelines.utils.sdv_ratings_publication import (
+    SourcePublicationError,
+    _validate_parsed_rows,
+)
 
 FIXTURE_DIR = "tests/fixtures/flatfiles"
+
+REVIEWED_RATINGS_EXTRAS = {"fei_off_rank", "fei_def_rank", "fei_net_rank"}
+
+
+def _ratings_2026_parquet(extra: dict | None = None, omit: str | None = None) -> bytes:
+    """One row shaped like the 2026 file: 16 contract columns plus 3 FEI ranks."""
+    data = {column: [1.5] for column in SDV_RATINGS_PUBLICATION.columns}
+    for column in ("games", "off_rank", "def_rank", "net_rank"):
+        data[column] = [10]
+    data.update(season=[2026], through_week=[10], team_id=["333"])
+    data.update({column: [5] for column in sorted(REVIEWED_RATINGS_EXTRAS)})
+    data.update(extra or {})
+    if omit:
+        del data[omit]
+    buf = io.BytesIO()
+    pyarrow.parquet.write_table(pa.table(data), buf)
+    return buf.getvalue()
+
+
+def _parse_ratings_2026(raw: bytes) -> list[dict]:
+    ctx = ParseContext(source="sdv_ratings_weekly", snapshot_date=date(2026, 11, 10), season=2026)
+    return list(sportsdataverse.parse_ratings_weekly(raw, ctx))
 
 
 def _read_fixture(name: str) -> bytes:
@@ -306,6 +333,39 @@ class TestParseRatingsWeekly:
         assert isinstance(row["team_id"], int)
         assert isinstance(row["adj_off_epa"], float)
         assert isinstance(row["games"], int)
+
+    def test_reviewed_fei_ranks_are_dropped_and_rows_validate(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            rows = _parse_ratings_2026(_ratings_2026_parquet())
+
+        assert len(rows) == 1
+        assert set(rows[0]) == set(SDV_RATINGS_PUBLICATION.columns)
+        assert rows[0]["team_id"] == 333
+        assert "unreviewed column" not in caplog.text
+        _validate_parsed_rows(rows, 1, 2026)
+
+    def test_unknown_column_is_kept_logged_and_rejected(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            rows = _parse_ratings_2026(_ratings_2026_parquet(extra={"sor_rank": [3]}))
+
+        assert set(rows[0]) == set(SDV_RATINGS_PUBLICATION.columns) | {"sor_rank"}
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "sor_rank" in warnings[0].getMessage()
+        assert "fei_off_rank" not in warnings[0].getMessage()
+        with pytest.raises(SourcePublicationError, match="16-column parser contract"):
+            _validate_parsed_rows(rows, 1, 2026)
+
+    def test_missing_contract_column_is_still_rejected(self):
+        rows = _parse_ratings_2026(_ratings_2026_parquet(omit="net_rank"))
+
+        with pytest.raises(SourcePublicationError, match="16-column parser contract"):
+            _validate_parsed_rows(rows, 1, 2026)
+
+    def test_reviewed_extras_do_not_overlap_contract(self):
+        extras = sportsdataverse.RATINGS_WEEKLY_REVIEWED_EXTRA_COLUMNS
+        assert extras == REVIEWED_RATINGS_EXTRAS
+        assert extras.isdisjoint(SDV_RATINGS_PUBLICATION.columns)
 
     def test_team_id_coerced_from_string(self):
         """Source ships team_id as a string; parser must cast to int."""

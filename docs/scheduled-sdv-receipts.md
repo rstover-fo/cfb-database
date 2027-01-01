@@ -30,6 +30,10 @@ evidence and upstream corrections remain reachable. The normal run fetches
 one artifact per active source, with the existing bounded fetch retries;
 redirects can add HTTP requests. These files do not consume CFBD API quota.
 
+The ratings parser drops only three reviewed upstream columns
+(`fei_off_rank`, `fei_def_rank`, `fei_net_rank`); any other new column is
+logged by name and fails publication until it has been reviewed.
+
 Ratings use their in-file season. Registered crosswalk files have no season
 column, so scheduled receipts use the reviewed registered filename as their
 season basis. Publishing complete 2025 crosswalks does not satisfy freshness

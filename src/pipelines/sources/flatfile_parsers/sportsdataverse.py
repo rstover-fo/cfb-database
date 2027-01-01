@@ -76,6 +76,7 @@ from datetime import date, datetime
 
 import pyarrow.parquet
 
+from ...config.source_publication_assets import SDV_RATINGS_PUBLICATION
 from ..flat_files import ParseContext, ParserStructureError
 
 logger = logging.getLogger(__name__)
@@ -341,10 +342,17 @@ def parse_fpi_weekly(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
         logger.info(f"sdv_fpi_weekly: dropped {dropped_count} row(s) with null PK column(s)")
 
 
+# Upstream columns reviewed and deliberately left out of the publication
+# contract (added to the 2026 file): they only rank fei_off, fei_def and
+# fei_net, which are already stored, and no consumer reads them. Keep this set
+# exact: any other new column must still fail publication validation.
+RATINGS_WEEKLY_REVIEWED_EXTRA_COLUMNS = frozenset({"fei_off_rank", "fei_def_rank", "fei_net_rank"})
+
+
 def parse_ratings_weekly(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
     """Parse cfb_ratings_weekly_{season}.parquet into ratings.sdv_ratings_weekly rows.
 
-    Real columns (16; season/through_week/team_id all present in-file --
+    Contract columns (16; season/through_week/team_id all present in-file --
     ``ctx.season`` is NOT consulted): season (int64), team_id (large_string
     holding a plain integer, e.g. "333" -- coerced to int here so it lines up
     with fpi_weekly's int64 team_id and ref.teams.id), adj_off_epa,
@@ -354,6 +362,11 @@ def parse_ratings_weekly(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
     system's (adjusted-EPA + FEI) wide-format weekly snapshot, not a
     long-format multi-system table; a second external system would need
     either a new table or a reshape, not a bolt-on column here.
+
+    Only RATINGS_WEEKLY_REVIEWED_EXTRA_COLUMNS are removed from the yielded
+    rows. Any other column outside the contract is logged as a WARNING and
+    left in the row, so publication validation rejects the file until that
+    column has been reviewed.
 
     PK: (season, through_week, team_id) -- verified 0 duplicate keys, 0 null
     values in any column, across 2124 rows in the 2025 file.
@@ -365,6 +378,15 @@ def parse_ratings_weekly(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
     missing = required - schema_names
     if missing:
         raise ParserStructureError(f"sdv_ratings_weekly: missing column(s): {sorted(missing)}")
+
+    unexpected = sorted(
+        schema_names - set(SDV_RATINGS_PUBLICATION.columns) - RATINGS_WEEKLY_REVIEWED_EXTRA_COLUMNS
+    )
+    if unexpected:
+        logger.warning(
+            "sdv_ratings_weekly: unreviewed column(s) outside the publication contract: "
+            + ", ".join(unexpected)
+        )
 
     double_cols = [
         "adj_off_epa",
@@ -401,6 +423,9 @@ def parse_ratings_weekly(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
         for col in double_cols:
             if row.get(col) is not None:
                 row[col] = float(row[col])
+
+        for col in RATINGS_WEEKLY_REVIEWED_EXTRA_COLUMNS:
+            row.pop(col, None)
 
         yield row
 

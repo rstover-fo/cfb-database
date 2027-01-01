@@ -5,8 +5,11 @@ expose the correct columns, and respond to filtered queries.
 """
 
 import warnings
+from datetime import UTC, datetime, timedelta
 
 import pytest
+
+from src.pipelines.game_identity import CANCELLED_GAME_IDS, eligible_game_sql
 
 
 def _fetch_all(conn, query, params=None):
@@ -1177,6 +1180,138 @@ class TestTeamHistory:
 # Test: game_detail filters
 # ---------------------------------------------------------------------------
 
+# CFBD can mark a game completed before it posts the score. 48 hours lets two
+# daily loads start after any kickoff before a missing score counts.
+MISSING_SCORE_GRACE = timedelta(hours=48)
+# CFBD leaves a few lower-division games completed without a score. This is a
+# total across all seasons, so an unreviewed backlog cannot grow unnoticed.
+MAX_LOWER_DIVISION_MISSING_SCORES = 10
+
+# Reviewed cancelled and superseded games are not contests, so they are excluded.
+MISSING_SCORES_QUERY = f"""
+    SELECT d.game_id, d.season, d.season_type, d.week, d.start_date,
+           g.home_classification, g.away_classification,
+           d.home_team, d.home_points, d.away_team, d.away_points
+    FROM api.game_detail d
+    JOIN core.games g ON g.id = d.game_id
+    WHERE d.completed = true
+      AND d.season >= 2004
+      AND (d.home_points IS NULL OR d.away_points IS NULL)
+      AND {eligible_game_sql("d.game_id")}
+    ORDER BY d.season DESC, d.game_id
+"""
+
+
+def _split_missing_scores(games, now):
+    """Split games without scores into (recent, fbs, lower_division).
+
+    Recent means kicked off less than MISSING_SCORE_GRACE ago. A NULL or future
+    kickoff gets no grace. Naive kickoffs are read as UTC.
+    """
+    recent, fbs, lower_division = [], [], []
+    for game in games:
+        kickoff = game["start_date"]
+        if kickoff is not None and kickoff.tzinfo is None:
+            kickoff = kickoff.replace(tzinfo=UTC)
+        classifications = {
+            (game[side] or "").lower() for side in ("home_classification", "away_classification")
+        }
+        if kickoff is not None and now - MISSING_SCORE_GRACE < kickoff <= now:
+            recent.append(game)
+        elif "fbs" in classifications:
+            fbs.append(game)
+        else:
+            lower_division.append(game)
+    return recent, fbs, lower_division
+
+
+def _describe_games(games, limit=20):
+    """One line per game, up to limit, then a count of those left out."""
+    lines = [
+        f"  {g['game_id']} season={g['season']} {g['season_type']} week={g['week']} "
+        f"kickoff={g['start_date']} "
+        f"{g['away_team']} ({g['away_classification']}) {g['away_points']} at "
+        f"{g['home_team']} ({g['home_classification']}) {g['home_points']}"
+        for g in games[:limit]
+    ]
+    if len(games) > limit:
+        lines.append(f"  (+{len(games) - limit} more)")
+    return "\n".join(lines)
+
+
+_NOW = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+
+
+def _missing_score_game(**overrides):
+    game = {
+        "game_id": 1,
+        "season": 2026,
+        "season_type": "regular",
+        "week": 1,
+        "start_date": _NOW - timedelta(days=30),
+        "home_classification": "iii",
+        "away_classification": "iii",
+        "home_team": "Home U",
+        "home_points": None,
+        "away_team": "Away U",
+        "away_points": None,
+    }
+    return game | overrides
+
+
+class TestMissingScoreHelpers:
+    """Offline checks for the completed-games-have-scores rules."""
+
+    @pytest.mark.parametrize(
+        ("overrides", "bucket"),
+        [
+            ({"start_date": _NOW - timedelta(hours=47), "home_classification": "fbs"}, "recent"),
+            ({"start_date": _NOW - timedelta(hours=47)}, "recent"),
+            ({"start_date": _NOW, "home_classification": "fbs"}, "recent"),
+            ({"start_date": _NOW - timedelta(hours=48), "home_classification": "fbs"}, "fbs"),
+            ({"home_classification": "fbs", "away_classification": "fcs"}, "fbs"),
+            ({"home_classification": "fcs", "away_classification": "fbs"}, "fbs"),
+            ({"home_classification": "FBS"}, "fbs"),
+            ({"start_date": None, "home_classification": "fbs"}, "fbs"),
+            ({"start_date": None}, "lower_division"),
+            ({"start_date": _NOW + timedelta(hours=1), "home_classification": "fbs"}, "fbs"),
+            ({"start_date": _NOW + timedelta(hours=1)}, "lower_division"),
+            ({"start_date": _NOW - timedelta(hours=49)}, "lower_division"),
+            ({"home_classification": None, "away_classification": None}, "lower_division"),
+            ({"start_date": (_NOW - timedelta(hours=1)).replace(tzinfo=None)}, "recent"),
+        ],
+    )
+    def test_split_missing_scores(self, overrides, bucket):
+        game = _missing_score_game(**overrides)
+        split = _split_missing_scores([game], _NOW)
+        expected = {"recent": [], "fbs": [], "lower_division": []}
+        expected[bucket] = [game]
+        assert dict(zip(expected, split)) == expected
+
+    def test_describe_games_shows_identity_and_scores(self):
+        game = _missing_score_game(
+            game_id=401773541,
+            week=3,
+            home_classification="fbs",
+            away_classification="fcs",
+            home_points=62,
+        )
+        assert _describe_games([game]) == (
+            "  401773541 season=2026 regular week=3 kickoff=2026-12-01 12:00:00+00:00 "
+            "Away U (fcs) None at Home U (fbs) 62"
+        )
+
+    def test_describe_games_truncates(self):
+        games = [_missing_score_game(game_id=i) for i in range(23)]
+        lines = _describe_games(games).splitlines()
+        assert len(lines) == 21
+        assert lines[-1] == "  (+3 more)"
+        assert "more)" not in _describe_games(games[:20])
+
+    def test_query_excludes_reviewed_games(self):
+        assert eligible_game_sql("d.game_id") in MISSING_SCORES_QUERY
+        assert all(str(game_id) in MISSING_SCORES_QUERY for game_id in CANCELLED_GAME_IDS)
+
 
 class TestGameDetail:
     """api.game_detail — single game detail view."""
@@ -1192,20 +1327,27 @@ class TestGameDetail:
         assert 1000 <= count <= 5000, f"Season 2024 returned {count} games, expected 1000-5000"
 
     def test_completed_games_have_scores(self, db_conn):
-        """Completed games should have non-null scores."""
-        count_missing = _fetch_count(
-            db_conn,
-            """
-            SELECT COUNT(*)
-            FROM api.game_detail
-            WHERE completed = true
-              AND season >= 2004
-              AND (home_points IS NULL OR away_points IS NULL)
-            """,
+        """Completed games have scores, apart from reviewed and very recent games."""
+        rows, columns = _fetch_all(db_conn, MISSING_SCORES_QUERY)
+        games = [dict(zip(columns, row)) for row in rows]
+        recent, fbs, lower_division = _split_missing_scores(games, datetime.now(UTC))
+
+        tolerated = recent + lower_division
+        if tolerated:
+            warnings.warn(
+                f"{len(tolerated)} completed game(s) have no score "
+                f"({len(recent)} recent, {len(lower_division)} lower-division):\n"
+                f"{_describe_games(tolerated)}",
+                stacklevel=2,
+            )
+        assert not fbs, (
+            f"{len(fbs)} completed FBS game(s) have no score and no kickoff "
+            f"in the last 48h:\n{_describe_games(fbs)}"
         )
-        # Allow a small number of edge cases (cancelled/forfeited games)
-        assert count_missing <= 5, (
-            f"Found {count_missing} completed games with NULL scores (>5 is concerning)"
+        assert len(lower_division) <= MAX_LOWER_DIVISION_MISSING_SCORES, (
+            f"{len(lower_division)} completed lower-division games have no score "
+            f"(limit {MAX_LOWER_DIVISION_MISSING_SCORES}). Resolve each one in "
+            f"game_results.py or game_identity.py:\n{_describe_games(lower_division)}"
         )
 
     def test_winner_matches_scores(self, db_conn):

@@ -1,0 +1,19 @@
+{
+  "name": "cfb-daily-load-scheduler",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-09-01",
+  // No routes and no public URL: the Worker only runs on its cron trigger.
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // Same minute as the fallback cron in .github/workflows/daily-load.yml.
+  "triggers": { "crons": ["23 9 * * *"] },
+  // Required secret, set with `wrangler secret put GITHUB_DISPATCH_TOKEN`.
+  // Never add it here.
+  "vars": {
+    "GITHUB_OWNER": "rstover-fo",
+    "GITHUB_REPO": "cfb-database",
+    "WORKFLOW_FILE": "daily-load.yml",
+    "GIT_REF": "main"
+  }
+}

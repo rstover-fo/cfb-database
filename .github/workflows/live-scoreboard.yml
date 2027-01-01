@@ -3,8 +3,9 @@ name: Live Scoreboard
 # Saturday in-game polling (Tier 3 analytics, docs/plans/2026-07-21-tier3-analytics-plan.md,
 # Pillar D). Ticks every 5 minutes from Saturday noon ET through Sunday 3am
 # ET (cron below is in UTC). A guard step checks core.games for any game
-# starting today before ever calling CFBD, so bye Saturdays / off-season
-# ticks are a clean no-op with zero API calls. Each poll that does run is ONE
+# kicking off today (UTC) or in the last 10 hours before ever calling CFBD, so
+# bye Saturdays / off-season ticks are a clean no-op with zero API calls, and a
+# game running past UTC midnight is still polled. Each poll that does run is ONE
 # /scoreboard call covering every live game (scripts/poll_scoreboard.py),
 # writing live.scoreboard_snapshots rows with the house closed-form live win
 # probability (src/schemas/migrations/028_live_schema.sql).
@@ -59,20 +60,23 @@ jobs:
         run: |
           python - <<'PY'
           import os
+          from datetime import UTC, datetime
 
           import psycopg2
 
+          from scripts.poll_scoreboard import kickoff_window
           from src.pipelines.config.years import get_current_season
 
+          start, end = kickoff_window(datetime.now(UTC))
           conn = psycopg2.connect(os.environ["SUPABASE_DB_URL"])
           try:
               with conn.cursor() as cur:
                   cur.execute(
                       "SELECT EXISTS ("
                       "SELECT 1 FROM core.games "
-                      "WHERE start_date::date = (now() AT TIME ZONE 'utc')::date "
+                      "WHERE start_date >= %s AND start_date < %s "
                       "AND season = %s)",
-                      (get_current_season(),),
+                      (start, end, get_current_season()),
                   )
                   (has_games,) = cur.fetchone()
           finally:

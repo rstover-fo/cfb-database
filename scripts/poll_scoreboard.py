@@ -58,6 +58,7 @@ import logging
 import math
 import sys
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 
 from scripts.compute_predictions import elo_margin, fetch_elo_current, resolve_elo
 from src.pipelines.config.years import get_current_season
@@ -145,18 +146,41 @@ def snapshot_hash(
     home_points: int | None,
     away_points: int | None,
     possession: str | None,
+    status: str | None,
 ) -> str:
     """MD5 over the fields that define "the same game state".
 
     Used to dedup TV-timeout poll ticks: if a game's (period, clock,
-    home_points, away_points, possession) are unchanged since its latest
-    stored snapshot, the new tick is skipped rather than inserted --
+    home_points, away_points, possession, status) are unchanged since its
+    latest stored snapshot, the new tick is skipped rather than inserted --
     live.scoreboard_snapshots is otherwise append-only (migration 029's
     header). Any one of these fields changing (a play happened, the clock
-    ticked, possession flipped) produces a different hash and a new row.
+    ticked, possession flipped, the game went final) produces a different
+    hash and a new row. `status` is the normalized string from
+    parse_scoreboard_game.
     """
-    raw = "|".join(str(v) for v in (game_id, period, clock, home_points, away_points, possession))
+    fields = (game_id, period, clock, home_points, away_points, possession, status)
+    raw = "|".join(str(v) for v in fields)
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+# A game that kicked off this recently may still be in progress after UTC
+# midnight.
+LATE_GAME_LOOKBACK = timedelta(hours=10)
+
+
+def kickoff_window(now: datetime) -> tuple[datetime, datetime]:
+    """[start, end) kickoff times that make a poll worthwhile at `now`.
+
+    Used by live-scoreboard.yml's games-today guard: all of the current UTC
+    day, extended back over the last LATE_GAME_LOOKBACK when that reaches into
+    yesterday. Raises ValueError if `now` is naive.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    now = now.astimezone(UTC)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return min(midnight, now - LATE_GAME_LOOKBACK), midnight + timedelta(days=1)
 
 
 # Status strings are normalized (lower-cased, spaces -> underscores) before
@@ -426,6 +450,7 @@ def run(conn, raw_games: list[dict], dry_run: bool = False) -> None:
             home_points,
             away_points,
             game["possession"],
+            game["status"],
         )
 
         if latest_hashes.get(game["game_id"]) == game_hash:

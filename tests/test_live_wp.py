@@ -10,13 +10,17 @@ docs/plans/2026-07-21-tier3-analytics-plan.md, Pillar D.
 """
 
 import random
+from datetime import UTC, datetime, timedelta, timezone
+from unittest.mock import MagicMock
 
 import pytest
 
+from scripts import poll_scoreboard
 from scripts.calibrate_live_wp import brier_score, grid_search_sigma
 from scripts.poll_scoreboard import (
     clamp,
     house_live_home_wp,
+    kickoff_window,
     parse_clock,
     snapshot_hash,
 )
@@ -128,18 +132,86 @@ class TestParseClock:
 
 class TestSnapshotHash:
     def test_identical_state_same_hash(self):
-        h1 = snapshot_hash(401520281, 2, "07:30", 14, 10, "home")
-        h2 = snapshot_hash(401520281, 2, "07:30", 14, 10, "home")
+        h1 = snapshot_hash(401520281, 2, "07:30", 14, 10, "home", "in_progress")
+        h2 = snapshot_hash(401520281, 2, "07:30", 14, 10, "home", "in_progress")
         assert h1 == h2
 
     def test_field_change_yields_different_hash(self):
-        base = snapshot_hash(401520281, 2, "07:30", 14, 10, "home")
-        assert snapshot_hash(401520281, 2, "07:29", 14, 10, "home") != base  # clock
-        assert snapshot_hash(401520281, 2, "07:30", 21, 10, "home") != base  # home_points
-        assert snapshot_hash(401520281, 2, "07:30", 14, 17, "home") != base  # away_points
-        assert snapshot_hash(401520281, 2, "07:30", 14, 10, "away") != base  # possession
-        assert snapshot_hash(401520281, 3, "07:30", 14, 10, "home") != base  # period
-        assert snapshot_hash(401520282, 2, "07:30", 14, 10, "home") != base  # game_id
+        live = "in_progress"
+        base = snapshot_hash(401520281, 2, "07:30", 14, 10, "home", live)
+        assert snapshot_hash(401520281, 2, "07:29", 14, 10, "home", live) != base  # clock
+        assert snapshot_hash(401520281, 2, "07:30", 21, 10, "home", live) != base  # home_points
+        assert snapshot_hash(401520281, 2, "07:30", 14, 17, "home", live) != base  # away_points
+        assert snapshot_hash(401520281, 2, "07:30", 14, 10, "away", live) != base  # possession
+        assert snapshot_hash(401520281, 3, "07:30", 14, 10, "home", live) != base  # period
+        assert snapshot_hash(401520282, 2, "07:30", 14, 10, "home", live) != base  # game_id
+        assert snapshot_hash(401520281, 2, "07:30", 14, 10, "home", "completed") != base  # status
+
+
+class TestRunDedup:
+    """run() end to end with the DB reads and writes replaced."""
+
+    @staticmethod
+    def _raw_game(status: str) -> dict:
+        return {
+            "id": 401520281,
+            "season": 2026,
+            "status": status,
+            "period": 4,
+            "clock": "00:00",
+            "homeTeam": {"name": "Home U", "points": 24},
+            "awayTeam": {"name": "Away State", "points": 17},
+        }
+
+    def test_status_only_change_inserts_and_identical_tick_dedups(self, monkeypatch):
+        stored: dict[int, str] = {}
+        written: list[dict] = []
+
+        def write(_conn, rows):
+            written.extend(rows)
+            stored.update({row["game_id"]: row["snapshot_hash"] for row in rows})
+
+        monkeypatch.setattr(poll_scoreboard, "fetch_elo_current", lambda _conn: {})
+        monkeypatch.setattr(poll_scoreboard, "fetch_wp_params", lambda _conn: (16.0, None))
+        monkeypatch.setattr(
+            poll_scoreboard, "fetch_latest_hashes", lambda _conn, _ids: dict(stored)
+        )
+        monkeypatch.setattr(poll_scoreboard, "write_snapshots", write)
+
+        for status in ("in_progress", "in_progress", "completed", "completed"):
+            poll_scoreboard.run(MagicMock(), [self._raw_game(status)])
+
+        assert [row["status"] for row in written] == ["in_progress", "completed"]
+
+
+class TestKickoffWindow:
+    @staticmethod
+    def _includes(now: datetime, kickoff: datetime) -> bool:
+        start, end = kickoff_window(now)
+        return start <= kickoff < end
+
+    def test_game_crossing_midnight_is_included(self):
+        now = datetime(2026, 10, 4, 1, 0, tzinfo=UTC)
+        assert self._includes(now, datetime(2026, 10, 3, 23, 30, tzinfo=UTC))
+
+    def test_old_game_is_excluded(self):
+        now = datetime(2026, 10, 4, 1, 0, tzinfo=UTC)
+        assert not self._includes(now, datetime(2026, 10, 3, 14, 0, tzinfo=UTC))
+
+    def test_all_of_today_stays_included_and_tomorrow_does_not(self):
+        now = datetime(2026, 10, 3, 16, 0, tzinfo=UTC)
+        assert self._includes(now, datetime(2026, 10, 3, 0, 0, tzinfo=UTC))
+        assert self._includes(now, datetime(2026, 10, 3, 23, 59, tzinfo=UTC))
+        assert not self._includes(now, datetime(2026, 10, 4, 0, 0, tzinfo=UTC))
+
+    def test_non_utc_now_is_converted(self):
+        eastern = timezone(timedelta(hours=-4))
+        now = datetime(2026, 10, 3, 21, 0, tzinfo=eastern)  # 01:00 UTC Oct 4
+        assert kickoff_window(now) == kickoff_window(datetime(2026, 10, 4, 1, 0, tzinfo=UTC))
+
+    def test_naive_now_is_rejected(self):
+        with pytest.raises(ValueError, match="timezone-aware"):
+            kickoff_window(datetime(2026, 10, 3, 16, 0))
 
 
 class TestCalibrationGridRecovery:

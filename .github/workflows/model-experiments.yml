@@ -35,7 +35,7 @@ on:
           - committee         # playoff committee ranking model, held out by season
           - backfill          # full features.team_week rebuild (2015+)
       hypothesis:
-        description: "Registered hypothesis, such as H-0001. Required for every screen"
+        description: "Registered hypothesis, such as H-0001. Required for every screen and committee test"
         required: false
         type: string
 

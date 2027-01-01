@@ -34,6 +34,11 @@ on:
         required: false
         type: string
         default: ""
+      skip_consumer_refresh:
+        description: "Set by daily-load when a parent mart may be stale; skips the crossvalidation refresh"
+        required: false
+        type: boolean
+        default: false
     secrets:
       SUPABASE_DB_URL:
         required: true
@@ -192,8 +197,10 @@ jobs:
       - name: Refresh external-rating consumers
         # A failed multi-source load may still have committed new ratings.
         # Refresh those rows, but preserve the failed load/job status. Skip
-        # cancellation and setup failures where the import step never ran.
-        if: ${{ inputs.receipt_canary_action == 'none' && !cancelled() && (steps.load_flat_files.outcome == 'success' || steps.load_flat_files.outcome == 'failure') }}
+        # cancellation and setup failures where the import step never ran. Also
+        # skip when the caller says a parent mart may be stale: --views assumes
+        # parents are current, so this would mix old team EPA with new ratings.
+        if: ${{ inputs.receipt_canary_action == 'none' && !inputs.skip_consumer_refresh && !cancelled() && (steps.load_flat_files.outcome == 'success' || steps.load_flat_files.outcome == 'failure') }}
         # Also retry after hash-skips or an empty due plan.
         run: python scripts/refresh_marts.py --views marts.epa_crossvalidation
       - name: Open or update failure issue
@@ -228,8 +235,9 @@ jobs:
       - name: Close recovered failure issue
         # Only a default-branch --due run that confirmed a source proves
         # recovery. A one-source or one-season run, or an off-cadence run with
-        # nothing due, can pass while the unattended load is still broken.
-        if: ${{ success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') && inputs.receipt_canary_action == 'none' && !inputs.source && !inputs.seasons && steps.load_flat_files.outputs.checked_sources > 0 }}
+        # nothing due, can pass while the unattended load is still broken. So can
+        # a run that skipped the consumer refresh the issue may be about.
+        if: ${{ success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main') && inputs.receipt_canary_action == 'none' && !inputs.skip_consumer_refresh && !inputs.source && !inputs.seasons && steps.load_flat_files.outputs.checked_sources > 0 }}
         continue-on-error: true # a GitHub API error must not fail a good run
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:

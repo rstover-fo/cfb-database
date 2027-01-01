@@ -77,6 +77,7 @@ def test_daily_verification_waits_for_load_and_flat_files() -> None:
         "needs": "load",
         "if": "${{ !cancelled() && needs.load.result != 'skipped' }}",
         "uses": "./.github/workflows/flat-files.yml",
+        "with": {"skip_consumer_refresh": "${{ needs.load.outputs.marts_refreshed != 'true' }}"},
         "secrets": {"SUPABASE_DB_URL": "${{ secrets.SUPABASE_DB_URL }}"},
     }
     assert workflow["jobs"]["load"]["needs"] == "guard"

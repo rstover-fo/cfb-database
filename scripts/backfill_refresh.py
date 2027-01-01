@@ -640,7 +640,7 @@ def run_batch(
 
 
 def report_drain_work() -> None:
-    """Step output telling the workflow this run loaded games or finalized.
+    """Step output telling the workflow this run refreshed games or finalized.
 
     A no-op run writes nothing, so it cannot close an open failure issue.
     """
@@ -1262,7 +1262,8 @@ def main() -> None:
     # A failed finalize (adjusted-EPA refit or mart refresh) or a confirmed
     # CFBD outage must fail the run -- PR #75 F7 / advanced-box health.
     report_partial_bad_data(result)
-    if result.get("loaded"):
+    # "loaded" counts attempted games; the no_data ones refreshed nothing.
+    if result.get("loaded", 0) > result.get("no_data", 0):
         report_drain_work()
     sys.exit(1 if result.get("status") in {"finalize_failed", "outage"} else 0)
 

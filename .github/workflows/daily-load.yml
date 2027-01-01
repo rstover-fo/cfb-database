@@ -92,9 +92,16 @@ jobs:
       # The marts the compute steps read. tests/test_daily_load_workflow.py fails
       # if a compute script reads a mart that is not listed here.
       COMPUTE_INPUT_MARTS: marts.play_epa,marts.returning_production,marts.team_wepa_season
+      # The marts built on compute output, directly or through another mart. Held
+      # back when a compute step fails, so a half-written table never reaches them
+      # and nothing compares old compute output with new rows. Same test checks it.
+      COMPUTE_OUTPUT_MARTS: marts.house_elo,marts.house_elo_game,marts.team_adjusted_epa,marts.adjusted_epa_week,marts.scored_matchup_edges,marts.prediction_accuracy,marts.team_week_features,marts.epa_crossvalidation
     outputs:
       # Recaps are written once, so they need every source and the compute inputs.
       recaps_ready: ${{ steps.load_season.outcome == 'success' && steps.compute_gate.outcome == 'success' }}
+      # False when a mart may be stale: the flat-file job then leaves its
+      # consumer refresh alone.
+      marts_refreshed: ${{ steps.remaining_marts.outputs.all_current == 'true' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -212,16 +219,28 @@ jobs:
       - name: Backtest season projections
         run: python scripts/backtest_preseason.py
       - name: Refresh remaining marts
+        id: remaining_marts
         # Also runs after a failed load or compute step: independent marts still
         # need their new rows.
         if: ${{ !cancelled() && (steps.load_season.outcome == 'success' || steps.load_season.outcome == 'failure') }}
         env:
           REFRESHED_INPUTS: ${{ steps.compute_inputs.outputs.refreshed }}
+          # The gate passed and the job is red, so a compute step failed. A
+          # failed gate means compute wrote nothing and needs no hold.
+          COMPUTE_FAILED: ${{ steps.compute_gate.outcome == 'success' && job.status == 'failure' }}
         run: |
-          if [ -n "$REFRESHED_INPUTS" ]; then
-            python scripts/refresh_marts.py --exclude "$REFRESHED_INPUTS"
+          excluded="$REFRESHED_INPUTS"
+          if [ "$COMPUTE_FAILED" = "true" ]; then
+            excluded="${excluded:+$excluded,}$COMPUTE_OUTPUT_MARTS"
+          fi
+          if [ -n "$excluded" ]; then
+            python scripts/refresh_marts.py --exclude "$excluded"
           else
             python scripts/refresh_marts.py
+          fi
+          # A failed refresh has already exited. Held marts are not current either.
+          if [ "$COMPUTE_FAILED" != "true" ]; then
+            echo "all_current=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Report failed load stages
         if: ${{ !cancelled() && (steps.load_season.outcome == 'failure' || steps.compute_inputs.outcome == 'failure') }}
@@ -267,6 +286,8 @@ jobs:
     # Skip when the guard skipped the load (the dispatched run covers it).
     if: ${{ !cancelled() && needs.load.result != 'skipped' }}
     uses: ./.github/workflows/flat-files.yml
+    with:
+      skip_consumer_refresh: ${{ needs.load.outputs.marts_refreshed != 'true' }}
     secrets:
       SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
 

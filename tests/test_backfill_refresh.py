@@ -1348,9 +1348,12 @@ def test_main_exit_code_maps_outage(monkeypatch):
         ({"status": "not_created"}, False),
         ({"status": "ok", "loaded": 0}, False),
         ({"status": "ok", "loaded": 5}, True),
+        # loaded counts attempted games, so an all-miss run refreshed nothing.
+        ({"status": "ok", "loaded": 5, "no_data": 5}, False),
+        ({"status": "ok", "loaded": 5, "no_data": 4}, True),
     ],
 )
-def test_main_reports_drain_work_only_when_games_loaded(monkeypatch, tmp_path, result, did_work):
+def test_main_reports_drain_work_only_when_games_refreshed(monkeypatch, tmp_path, result, did_work):
     """A no-op scheduled run must not close the historical failure issue."""
     output = tmp_path / "outputs"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))

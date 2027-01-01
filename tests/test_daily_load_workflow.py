@@ -194,6 +194,35 @@ def test_recaps_read_only_the_compute_input_marts():
     assert not re.search(r"\*|(home|away)_(epa|success_rate)", GAME_DETAIL_SQL)
 
 
+def _compute_output_marts() -> list[str]:
+    return _workflow()["jobs"]["load"]["env"]["COMPUTE_OUTPUT_MARTS"].split(",")
+
+
+def test_compute_output_marts_match_what_compute_writes():
+    sources = _script_sources(_compute_scripts())
+    written = {
+        relation
+        for source in sources.values()
+        for text in _sql_strings(ast.parse(source))
+        for relation in re.findall(
+            r"\b(?:insert into|delete from|update|truncate)\s+(\w+\.\w+)", text
+        )
+    }
+    assert "features.team_week" in written
+
+    direct = {n for n, asset in REFRESH_GRAPH.assets.items() if written & set(asset.depends_on)}
+    fed = {n for n in REFRESH_GRAPH.assets if n in direct or REFRESH_GRAPH.ancestors(n) & direct}
+    assert sorted(_compute_output_marts()) == sorted(fed)
+
+
+def test_holding_compute_output_marts_leaves_independent_marts_refreshing():
+    held = _compute_output_marts()
+    planned = set(REFRESH_GRAPH.plan(exclude=held).views)
+
+    assert planned == set(REFRESH_GRAPH.assets) - set(held)
+    assert "marts.team_epa_season" in planned
+
+
 def test_compute_input_marts_are_independent_of_marts_and_compute_output():
     for mart in _compute_input_marts():
         ancestors = REFRESH_GRAPH.ancestors(mart)
@@ -351,8 +380,55 @@ def test_remaining_refresh_excludes_only_what_already_succeeded(tmp_path, refres
     assert calls == [["scripts/refresh_marts.py", *arguments]]
 
 
+@pytest.mark.parametrize(
+    ("failed", "refreshed", "excluded"),
+    [
+        ("true", "marts.play_epa", "marts.play_epa,marts.house_elo"),
+        ("true", "", "marts.house_elo"),
+        ("false", "marts.play_epa", "marts.play_epa"),
+    ],
+)
+def test_failed_compute_holds_back_the_marts_it_feeds(tmp_path, failed, refreshed, excluded):
+    code, calls, outputs = _run_with_fake_python(
+        tmp_path,
+        _step("Refresh remaining marts")["run"],
+        {
+            "REFRESHED_INPUTS": refreshed,
+            "COMPUTE_FAILED": failed,
+            "COMPUTE_OUTPUT_MARTS": "marts.house_elo",
+        },
+    )
+
+    assert code == 0
+    assert calls == [["scripts/refresh_marts.py", "--exclude", excluded]]
+    # Held marts are stale, so the flat-file job must not build on them.
+    assert outputs == ("" if failed == "true" else "all_current=true\n")
+
+
+def test_compute_failure_means_the_gate_passed_and_the_job_is_red():
+    step = _step("Refresh remaining marts")
+    assert step["env"]["COMPUTE_FAILED"] == (
+        "${{ steps.compute_gate.outcome == 'success' && job.status == 'failure' }}"
+    )
+    # A tolerated failure leaves job.status at success, so neither earlier
+    # tolerated step can trigger the hold.
+    gate = _index(_load_steps(), "Require compute inputs")
+    assert not any(s.get("continue-on-error") for s in _load_steps()[gate:])
+
+
+def test_flat_files_skip_the_consumer_refresh_unless_every_mart_refreshed():
+    jobs = _workflow()["jobs"]
+    assert _step("Refresh remaining marts")["id"] == "remaining_marts"
+    assert jobs["load"]["outputs"]["marts_refreshed"] == (
+        "${{ steps.remaining_marts.outputs.all_current == 'true' }}"
+    )
+    assert jobs["flat_files"]["with"] == {
+        "skip_consumer_refresh": "${{ needs.load.outputs.marts_refreshed != 'true' }}"
+    }
+
+
 def test_remaining_refresh_failure_fails_the_step(tmp_path):
-    code, _, _ = _run_with_fake_python(
+    code, _, outputs = _run_with_fake_python(
         tmp_path,
         _step("Refresh remaining marts")["run"],
         {"REFRESHED_INPUTS": ""},
@@ -360,6 +436,7 @@ def test_remaining_refresh_failure_fails_the_step(tmp_path):
     )
 
     assert code == 17
+    assert outputs == ""
 
 
 def test_remaining_refresh_runs_after_a_failed_load_or_compute_step():
@@ -422,7 +499,8 @@ ON_DEFAULT_BRANCH = (
             "flat-files.yml",
             "load",
             "Flat-file load failures",
-            "inputs.receipt_canary_action == 'none' && !inputs.source && !inputs.seasons && "
+            "inputs.receipt_canary_action == 'none' && !inputs.skip_consumer_refresh && "
+            "!inputs.source && !inputs.seasons && "
             "steps.load_flat_files.outputs.checked_sources > 0",
         ),
         (

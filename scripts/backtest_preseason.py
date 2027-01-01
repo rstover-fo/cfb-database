@@ -93,17 +93,25 @@ Usage:
 import argparse
 import logging
 import sys
+from pathlib import Path
 
 import numpy as np
 
-from scripts.compute_predictions import get_db_url
-from scripts.score_fitted import (
+# Run as a file, Python puts only scripts/ on the path; without an editable install the
+# repository root is missing.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.compute_predictions import get_db_url  # noqa: E402
+from scripts.research_registry import NotAuthorized, require_development_season  # noqa: E402
+from scripts.score_fitted import (  # noqa: E402
     fetch_available_train_through,
     load_fit,
     score_game,
     select_train_through,
 )
-from scripts.simulate_season import (
+from scripts.simulate_season import (  # noqa: E402
     BOWL_ELIGIBLE_WINS,
     DEFAULT_SEED,
     DEFAULT_SIMS,
@@ -113,8 +121,8 @@ from scripts.simulate_season import (
     simulate_wins,
     summarize,
 )
-from scripts.train_model import MODEL_VERSION, TEAM_WEEK_SOURCE_COLUMNS
-from src.pipelines.game_identity import eligible_game_sql
+from scripts.train_model import MODEL_VERSION, TEAM_WEEK_SOURCE_COLUMNS  # noqa: E402
+from src.pipelines.game_identity import eligible_game_sql  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -1118,6 +1126,10 @@ def main() -> None:
 
     if args.start > args.end:
         parser.error("--start must not be after --end")
+    try:
+        require_development_season(args.end)
+    except NotAuthorized as exc:
+        parser.exit(3, f"NOT AUTHORIZED: {exc}\n")
 
     if args.sweep_strength_share:
         try:

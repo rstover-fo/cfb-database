@@ -51,9 +51,21 @@ import argparse
 import logging
 import sys
 from collections import defaultdict
+from pathlib import Path
 
-from scripts.compute_predictions import elo_margin
-from scripts.poll_scoreboard import house_live_home_wp, parse_clock
+# Run as a file, Python puts only scripts/ on the path; without an editable install the
+# repository root is missing.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.compute_predictions import elo_margin  # noqa: E402
+from scripts.poll_scoreboard import house_live_home_wp, parse_clock  # noqa: E402
+from scripts.research_registry import (  # noqa: E402
+    LAST_DEVELOPMENT_SEASON,
+    NotAuthorized,
+    require_development_season,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -341,10 +353,10 @@ def discover_wp_columns(conn) -> dict:
     return resolved
 
 
-def fetch_wp_rows(conn, columns: dict) -> list[dict]:
+def fetch_wp_rows(conn, columns: dict, through_season: int) -> list[dict]:
     """metrics.win_probability rows joined to core.games (final score) and
     analytics.house_elo_game (pregame Elo), using the resolved column names
-    from discover_wp_columns."""
+    from discover_wp_columns. Games after `through_season` are left out."""
     import psycopg2.extras
 
     select_parts = [
@@ -369,6 +381,7 @@ def fetch_wp_rows(conn, columns: dict) -> list[dict]:
         WHERE g.completed = true
           AND g.home_points IS NOT NULL
           AND g.away_points IS NOT NULL
+          AND g.season <= %(through_season)s
           AND w.{columns["home_win_prob"]} IS NOT NULL
           AND w.{columns["home_score"]} IS NOT NULL
           AND w.{columns["away_score"]} IS NOT NULL
@@ -376,7 +389,7 @@ def fetch_wp_rows(conn, columns: dict) -> list[dict]:
     """
 
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(query)
+        cur.execute(query, {"through_season": through_season})
         return [dict(row) for row in cur.fetchall()]
 
 
@@ -418,7 +431,7 @@ def print_decile_table(deciles: list[dict]) -> None:
         )
 
 
-def run(conn, sigma_grid: list[float], write: bool) -> int:
+def run(conn, sigma_grid: list[float], write: bool, through_season: int) -> int:
     for schema, table in (("core", "games"), ("analytics", "house_elo_game")):
         if not table_exists(conn, schema, table):
             logger.error(f"{schema}.{table} is missing -- cannot reconstruct in-game states.")
@@ -427,7 +440,7 @@ def run(conn, sigma_grid: list[float], write: bool) -> int:
     columns = discover_wp_columns(conn)
     logger.info(f"metrics.win_probability columns resolved: {columns}")
 
-    rows = fetch_wp_rows(conn, columns)
+    rows = fetch_wp_rows(conn, columns, through_season)
     if not rows:
         logger.error(
             "No metrics.win_probability rows joined to core.games + "
@@ -487,7 +500,19 @@ def main() -> None:
         help="Write the winning sigma (+ fit metadata) to live.wp_params id=1. "
         "Without this flag the run is advisory-only.",
     )
+    parser.add_argument(
+        "--through-season",
+        type=int,
+        default=LAST_DEVELOPMENT_SEASON,
+        help="Last season to calibrate on (default and maximum %(default)s)",
+    )
     args = parser.parse_args()
+
+    try:
+        require_development_season(args.through_season)
+    except NotAuthorized as exc:
+        logger.error(str(exc))
+        sys.exit(3)
 
     try:
         sigma_grid = parse_sigma_grid(args.sigma_grid)
@@ -499,7 +524,7 @@ def main() -> None:
 
     conn = psycopg2.connect(get_db_url())
     try:
-        exit_code = run(conn, sigma_grid, args.write)
+        exit_code = run(conn, sigma_grid, args.write, args.through_season)
     except Exception:
         conn.rollback()
         logger.exception("Calibration failed")

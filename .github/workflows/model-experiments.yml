@@ -7,16 +7,16 @@ name: Model Feature Experiments
 # temporary PR-label trigger, since removed) and rejected all six
 # drive/trajectory candidates — verdicts recorded in
 # docs/brainstorms/2026-07-21-team-week-feature-design.md ("Decisions made").
-# The screen is pre-registered run-once: do not re-run it against the same
-# frame without a new pre-registration. off_ppd survived (screen v2), then
+# Screens run only for a hypothesis registered on main, and only once: see
+# docs/research/README.md. off_ppd survived (screen v2), then
 # passed the U4 isolated walk-forward gate here (run 30413381476) and is now
 # adopted into DIFF_FEATURE_COLUMNS -- see the design doc for the gate
 # numbers. The evaluate-candidates task that ran it has been retired: with
 # off_ppd already in production, re-running it would double-count the column.
 # A future candidate would re-add an evaluate-candidates-shaped task here.
 #
-# workflow_dispatch only: no PR-event trigger, so unmerged branch code never
-# runs with the database secret.
+# workflow_dispatch only. Both jobs refuse any ref except main. This stops
+# mistakes, not a branch that edits this file.
 #
 # Requires repo secret:
 #   SUPABASE_DB_URL - Supabase SESSION pooler URL
@@ -29,9 +29,14 @@ on:
         required: true
         type: choice
         options:
-          - screen            # pre-registered candidate screen v1 (already run; see header)
-          - screen-v2         # v2 amendment: control = frozen walk-forward model margin (run-once)
+          - screen            # weekly features; controls = Elo and adjusted EPA
+          - screen-v2         # weekly features; control = frozen model margin
+          - screen-preseason  # preseason features; controls = prior SP+ and recruiting
           - backfill          # full features.team_week rebuild (2015+)
+      hypothesis:
+        description: "Registered hypothesis, such as H-0001. Required for every screen"
+        required: false
+        type: string
 
 concurrency:
   group: model-experiments
@@ -42,14 +47,78 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.11"
-  SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
 
 jobs:
+  authorize:
+    name: Authorize the test
+    if: inputs.task != 'backfill'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # creates the claim tag; this job has no database secret
+    outputs:
+      claim: ${{ steps.check.outputs.claim }}
+      from_season: ${{ steps.check.outputs.from_season }}
+      to_season: ${{ steps.check.outputs.to_season }}
+    steps:
+      - name: Require main and a first attempt
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ] || [ "$GITHUB_RUN_ATTEMPT" != "1" ]; then
+            echo "::error::Tests run once, from main. Record this run's result instead of re-running it."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Check the registry and earlier claims
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HYPOTHESIS: ${{ inputs.hypothesis }}
+          TASK: ${{ inputs.task }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/research-test/" \
+            --jq '.[].ref' > "$RUNNER_TEMP/claims.txt"
+          python scripts/research_registry.py authorize --hypothesis "$HYPOTHESIS" \
+            --runner "$TASK" --claims-file "$RUNNER_TEMP/claims.txt" >> "$GITHUB_OUTPUT"
+      - name: Claim the one test
+        # GitHub refuses to create a tag that exists, so only one run can pass.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLAIM: ${{ steps.check.outputs.claim }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/$CLAIM" -f "sha=$GITHUB_SHA"
+
   run:
     name: Run ${{ inputs.task }}
+    needs: authorize
+    if: >-
+      ${{ !cancelled() && (needs.authorize.result == 'success' ||
+      (inputs.task == 'backfill' && needs.authorize.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      TASK: ${{ inputs.task }}
+      HYPOTHESIS: ${{ inputs.hypothesis }}
+      RESEARCH_TEST_CLAIM: ${{ needs.authorize.outputs.claim }}
+      FROM_SEASON: ${{ needs.authorize.outputs.from_season }}
+      TO_SEASON: ${{ needs.authorize.outputs.to_season }}
     steps:
+      - name: Require main, and a first attempt for tests
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run this workflow from main."
+            exit 1
+          fi
+          if [ "$TASK" != "backfill" ] && [ "$GITHUB_RUN_ATTEMPT" != "1" ]; then
+            echo "::error::This hypothesis has used its one test. Record the result."
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -60,13 +129,23 @@ jobs:
         # dlt requires the postgres:// scheme (see .dlt/secrets.toml.example)
         run: echo "DESTINATION__POSTGRES__CREDENTIALS=$(printf '%s' "$SUPABASE_DB_URL" | sed 's/^postgresql:/postgres:/')" >> "$GITHUB_ENV"
 
-      - name: Screen candidates (read-only)
+      - name: Screen weekly features (read-only)
         if: inputs.task == 'screen'
-        run: python scripts/screen_week_features.py
+        run: >-
+          python scripts/screen_week_features.py --hypothesis "$HYPOTHESIS"
+          --start-season "$FROM_SEASON" --end-season "$TO_SEASON"
 
-      - name: Screen candidates v2 — model-margin control (read-only)
+      - name: Screen weekly features against the model margin (read-only)
         if: inputs.task == 'screen-v2'
-        run: python scripts/screen_week_features.py --control-mode model-margin
+        run: >-
+          python scripts/screen_week_features.py --control-mode model-margin
+          --hypothesis "$HYPOTHESIS" --start-season "$FROM_SEASON" --end-season "$TO_SEASON"
+
+      - name: Screen preseason features (read-only)
+        if: inputs.task == 'screen-preseason'
+        run: >-
+          python scripts/screen_preseason_features.py --hypothesis "$HYPOTHESIS"
+          --from "$FROM_SEASON" --to "$TO_SEASON"
 
       - name: Full feature substrate rebuild
         if: inputs.task == 'backfill'

@@ -26,19 +26,71 @@ aggregate metric looks plausible.
 
 ## Pre-registration and screening
 
-Before measuring a candidate, record in the design document:
+Every test of a feature, parameter, calibration or model is registered in
+`docs/research/hypothesis-registry.jsonl` and merged to `main` before it runs.
+[How to use the registry](research/README.md). Amend the design document as well
+when the change affects something it governs.
+
+A registration states:
 
 - the hypothesis and exact candidate definition;
 - the evaluation window and eligible population;
 - controls, baseline, and leakage exclusions;
-- the primary metric, acceptance floor, and multiple-testing/FDR rule;
-- whether the screen is run once and what would justify an amendment.
+- the pass mark, including the minimum sample and the multiple-testing rule.
 
-Record the result with sample size, measured values, uncertainty or adjusted
-significance where applicable, and a verdict, including rejection or
-untestable. Do not rerun a rejected candidate under altered framing without a
-new pre-registration. Amendments respond to a demonstrated design flaw or new
-data contract, not to an unfavorable result.
+Rules:
+
+- **One test.** A registration allows one test. A run that crashes uses it up.
+- **Every result is recorded,** including failures, errors and untestable results.
+  No new test starts while an earlier one has no recorded result.
+- **The pass mark decides.** The verdict is calculated from the registered pass mark.
+  It can be stricter than the house floor, never looser.
+- **Old ideas stay closed.** Testing an earlier candidate again needs a new
+  registration that names the old verdict and gives one of three reasons: a design
+  flaw, new data, or a changed frame or controls. An unfavorable result is not a
+  reason. A renamed idea is still the same idea.
+- **Records are permanent.** Correct a mistake with a `note`.
+
+Screens use a floor of 0.08 for absolute partial correlation and 0.10 for the
+Benjamini-Hochberg q-value, across all candidates in the registration.
+
+## The 2026 holdout
+
+The 2026 season is held back to check ideas that already passed on earlier seasons.
+It can be used once.
+
+**It covers** every game with `season = 2026`, including bowls and playoff games
+played in January 2027, and everything calculated from those results: scores, plays,
+EPA, ratings, records, and forecast accuracy.
+
+**Until it opens, do not use it** to choose or adjust a feature, parameter,
+calibration, pass mark or model. Development tests end at 2025. A fit or rating that
+includes 2026 results cannot be an input to one.
+
+**Still allowed:**
+
+- loading, repairing and checking 2026 data;
+- publishing forecasts and their accuracy;
+- the scheduled `fitted_v1` refit after the season closes, because its method is
+  already fixed;
+- 2026 information known before the season, such as recruiting and the draft.
+
+**It opens when all of these are true:**
+
+1. The season is final under `src/pipelines/season_lifecycle.py`, which is no earlier
+   than February 1, 2027.
+2. An idea has passed its walk-forward test on seasons through 2025. A screen pass is
+   not enough.
+3. That idea's holdout pass mark was in its original registration.
+4. Every recorded exposure has been reviewed.
+5. Rob merges a `holdout_unlock` record naming one to three ideas.
+
+**Scoring it:** use a model trained through 2025, not the 2026 refit. Each named idea
+gets one result. Afterward 2026 is an ordinary past season, and the next holdout is
+2027. If nothing earns it, leave it closed.
+
+**If you see 2026 results while working on a model,** record an `exposure`. Looking is
+not a violation; hiding it is.
 
 ## Feature-vector compatibility
 

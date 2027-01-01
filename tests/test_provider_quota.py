@@ -31,7 +31,12 @@ def fake_dlt(monkeypatch):
 
 
 def test_logs_only_the_quota_fields(caplog):
-    payload = {"remainingCalls": 91234, "patronLevel": 4, "email": "someone@example.com"}
+    payload = {
+        "remainingCalls": 91234,
+        "monthlyLimit": 125000,
+        "resetAt": "2027-02-01T00:00:00.000Z",
+        "email": "someone@example.com",
+    }
 
     with (
         caplog.at_level(logging.INFO),
@@ -39,7 +44,7 @@ def test_logs_only_the_quota_fields(caplog):
     ):
         log_provider_quota()
 
-    assert "remaining calls 91234, tier 4, reset time not reported" in caplog.text
+    assert "remaining calls 91234 of 125000, reset 2027-02-01T00:00:00.000Z" in caplog.text
     assert "someone@example.com" not in caplog.text
 
 

@@ -535,7 +535,7 @@ To pick up corrections sooner than the sweep does:
 - The sweep stops once a season is final, so run the one-season command once in
   early February.
 
-Each non-dry load also logs CFBD's remaining quota, tier and reset time from
+Each non-dry load also logs CFBD's remaining quota, monthly limit and reset time from
 `/info`. It is log-only, cannot fail the load, and is skipped when
 `CFBD_QUOTA_MODE=durable`.
 

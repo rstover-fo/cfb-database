@@ -28,16 +28,17 @@ from src.pipelines.utils.sdv_ratings_publication import (
 
 FIXTURE_DIR = "tests/fixtures/flatfiles"
 
-REVIEWED_RATINGS_EXTRAS = {"fei_off_rank", "fei_def_rank", "fei_net_rank"}
+REVIEWED_RATINGS_EXTRAS = {"fei_off_rank", "fei_def_rank", "fei_net_rank", "ratings_engine"}
 
 
 def _ratings_2026_parquet(extra: dict | None = None, omit: str | None = None) -> bytes:
-    """One row shaped like the 2026 file: 16 contract columns plus 3 FEI ranks."""
+    """One row shaped like the 2026 file: 16 contract columns plus 4 reviewed extras."""
     data = {column: [1.5] for column in SDV_RATINGS_PUBLICATION.columns}
     for column in ("games", "off_rank", "def_rank", "net_rank"):
         data[column] = [10]
     data.update(season=[2026], through_week=[10], team_id=["333"])
-    data.update({column: [5] for column in sorted(REVIEWED_RATINGS_EXTRAS)})
+    data.update(fei_off_rank=[5], fei_def_rank=[9], fei_net_rank=[6])
+    data["ratings_engine"] = pa.array(["adj-epa-margin-2026-11-25"], type=pa.large_string())
     data.update(extra or {})
     if omit:
         del data[omit]
@@ -334,9 +335,12 @@ class TestParseRatingsWeekly:
         assert isinstance(row["adj_off_epa"], float)
         assert isinstance(row["games"], int)
 
-    def test_reviewed_fei_ranks_are_dropped_and_rows_validate(self, caplog):
+    def test_reviewed_extras_are_dropped_and_rows_validate(self, caplog):
+        raw = _ratings_2026_parquet()
+        assert len(pyarrow.parquet.read_schema(io.BytesIO(raw)).names) == 20
+
         with caplog.at_level(logging.WARNING):
-            rows = _parse_ratings_2026(_ratings_2026_parquet())
+            rows = _parse_ratings_2026(raw)
 
         assert len(rows) == 1
         assert set(rows[0]) == set(SDV_RATINGS_PUBLICATION.columns)
@@ -345,14 +349,17 @@ class TestParseRatingsWeekly:
         _validate_parsed_rows(rows, 1, 2026)
 
     def test_unknown_column_is_kept_logged_and_rejected(self, caplog):
+        raw = _ratings_2026_parquet(extra={"sor_rank": [3]})
+        assert len(pyarrow.parquet.read_schema(io.BytesIO(raw)).names) == 21
+
         with caplog.at_level(logging.WARNING):
-            rows = _parse_ratings_2026(_ratings_2026_parquet(extra={"sor_rank": [3]}))
+            rows = _parse_ratings_2026(raw)
 
         assert set(rows[0]) == set(SDV_RATINGS_PUBLICATION.columns) | {"sor_rank"}
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
         assert "sor_rank" in warnings[0].getMessage()
-        assert "fei_off_rank" not in warnings[0].getMessage()
+        assert not any(name in warnings[0].getMessage() for name in REVIEWED_RATINGS_EXTRAS)
         with pytest.raises(SourcePublicationError, match="16-column parser contract"):
             _validate_parsed_rows(rows, 1, 2026)
 

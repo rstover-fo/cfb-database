@@ -343,10 +343,17 @@ def parse_fpi_weekly(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
 
 
 # Upstream columns reviewed and deliberately left out of the publication
-# contract (added to the 2026 file): they only rank fei_off, fei_def and
-# fei_net, which are already stored, and no consumer reads them. Keep this set
-# exact: any other new column must still fail publication validation.
-RATINGS_WEEKLY_REVIEWED_EXTRA_COLUMNS = frozenset({"fei_off_rank", "fei_def_rank", "fei_net_rank"})
+# contract (added to the 2026 file). No consumer reads any of them:
+# - fei_off_rank, fei_def_rank, fei_net_rank only rank fei_off, fei_def and
+#   fei_net, which are already stored.
+# - ratings_engine (added 2026-11-25) is a string label for the upstream model
+#   build, constant across the file ("adj-epa-margin-2026-11-25" when reviewed).
+#   Because it is dropped here, a later change in its value goes unnoticed.
+# Keep this set exact: any other new column must still fail publication
+# validation.
+RATINGS_WEEKLY_REVIEWED_EXTRA_COLUMNS = frozenset(
+    {"fei_off_rank", "fei_def_rank", "fei_net_rank", "ratings_engine"}
+)
 
 
 def parse_ratings_weekly(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
@@ -358,7 +365,7 @@ def parse_ratings_weekly(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
     with fpi_weekly's int64 team_id and ref.teams.id), adj_off_epa,
     adj_def_epa, adj_st_epa, adj_net, fei_off, fei_def, fei_net, off_pace,
     net_z (double), games, off_rank, def_rank, net_rank (int), through_week
-    (int32). No system/label column -- this file is a single external
+    (int32). The contract has no system/label column -- this file is a single external
     system's (adjusted-EPA + FEI) wide-format weekly snapshot, not a
     long-format multi-system table; a second external system would need
     either a new table or a reshape, not a bolt-on column here.

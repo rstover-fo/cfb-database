@@ -190,7 +190,7 @@ class TestExpansionUnitWiring:
         assert ESTIMATED_CALLS["ratings"] == 13
 
     def test_stats_estimate_includes_the_three_new_resources(self):
-        assert ESTIMATED_CALLS["stats"] == 1_675
+        assert ESTIMATED_CALLS["stats"] == 3_865
 
     def test_playoffs_is_immutable_once_final(self):
         """CFP results for a finished season cannot change."""
@@ -593,6 +593,46 @@ class TestFinalSeasonScheduleReconciliation:
             load_season(2025, sources=["games"], skip_refresh=True, allow_skip_final=False)
 
         run_games.assert_called_once_with(years=[2025], schedule_only=False)
+
+    @pytest.mark.parametrize("unattended", [True, False], ids=["unattended", "explicit"])
+    def test_only_the_unattended_path_skips_loaded_games(self, unattended):
+        run_stats = MagicMock(return_value="loaded")
+        run_wp = MagicMock(return_value="loaded")
+        limiter = MagicMock()
+        limiter.get_status.return_value = {"remaining": 10_000}
+
+        with (
+            patch("scripts.load_season.season_is_final", return_value=False),
+            patch("psycopg2.connect", return_value=MagicMock()),
+            patch("scripts.compute_predictions.get_db_url", return_value="postgres://fake"),
+            patch("src.pipelines.run.run_stats_pipeline", run_stats),
+            patch("src.pipelines.run.run_metrics_wp_pipeline", run_wp),
+            patch("src.pipelines.utils.rate_limiter.get_rate_limiter", return_value=limiter),
+        ):
+            load_season(
+                2026,
+                sources=["stats", "metrics_wp"],
+                skip_refresh=True,
+                allow_skip_final=unattended,
+            )
+
+        run_stats.assert_called_once_with(years=[2026], only=None, skip_loaded_games=unattended)
+        run_wp.assert_called_once_with(seasons=[2026], honor_misses=unattended)
+
+    @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
+    def test_provider_quota_is_logged_only_on_real_runs(self, dry_run, monkeypatch):
+        import scripts.load_season as season_loader
+
+        log_quota = MagicMock()
+        monkeypatch.delenv("CFBD_QUOTA_MODE", raising=False)
+        monkeypatch.setattr("src.pipelines.utils.provider_quota.log_provider_quota", log_quota)
+        monkeypatch.setattr(season_loader, "load_season", MagicMock(return_value={}))
+        argv = ["load_season.py", "--season", "2026"] + (["--dry-run"] if dry_run else [])
+        monkeypatch.setattr("sys.argv", argv)
+
+        season_loader.main()
+
+        assert log_quota.call_count == (0 if dry_run else 1)
 
     def test_schedule_only_runner_does_not_fetch_drives_or_ancillary_resources(self):
         from src.pipelines.run import run_games_pipeline

@@ -213,6 +213,7 @@ def test_load_main_records_returned_errors(monkeypatch):
 
     monkeypatch.setattr(quota, "quota_operation", context)
     monkeypatch.setattr(load_season, "load_season", Mock(return_value={"errors": 1}))
+    monkeypatch.setattr("src.pipelines.utils.provider_quota.log_provider_quota", Mock())
     monkeypatch.setattr("sys.argv", ["load_season", "--season", "2026"])
     with pytest.raises(SystemExit) as error:
         load_season.main()

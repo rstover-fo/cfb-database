@@ -40,6 +40,8 @@ def runtime(monkeypatch):
     monkeypatch.setattr(run, "get_rate_limiter", lambda: limiter)
     monkeypatch.setattr("src.pipelines.utils.rate_limiter.get_rate_limiter", lambda: limiter)
     monkeypatch.setattr(run, "show_status", Mock())
+    # main()'s startup quota check would otherwise send a real request.
+    monkeypatch.setattr("src.pipelines.utils.provider_quota.log_provider_quota", Mock())
     monkeypatch.setattr(game_stats, "get_client", Mock())
     monkeypatch.setattr(rosters, "get_client", Mock())
     return pipeline

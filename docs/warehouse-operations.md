@@ -513,15 +513,52 @@ Before this, every off-season run re-ingested the entire finished previous seaso
 -- `get_current_season()` returns `year - 1` until August -- roughly 2,000 calls a
 day against the then-75,000/month budget for immutable data. That is what exhausted
 the quota behind the 2026-07-25 three-hour rate-limited run. `reference` and
-`metrics_wp` are never skipped (cheap / already self-limiting), and the
-upcoming-schedule refresh is unaffected. An explicit `--season` or `--sources`
-disables the skip entirely, so a backfill is never silently turned into a no-op;
-`--no-skip-final` forces it off on the daily path.
+`metrics_wp` are never skipped as whole sources (cheap / already self-limiting),
+and the upcoming-schedule refresh is unaffected. An explicit `--season` or
+`--sources` disables the skip entirely, so a backfill is never silently turned
+into a no-op; `--no-skip-final` forces it off on the daily path.
+
+**Per-game skip:** the same unattended path also narrows the two
+one-request-per-game loaders. The selection and retry rules are in
+`src/pipelines/utils/game_fanout.py`. `play_stats` reads completed games, all
+divisions, from `core.games` and requests:
+
+- every game that kicked off in the last 7 days, loaded or not, whatever the
+  miss ledger says;
+- any older game with no rows that has never been recorded as a miss;
+- an older game with no rows and a recorded miss once its retry is due: 7 days
+  after the last attempt if either side is FBS, 30 days otherwise;
+- 1/28 of the older loaded games (`game_id % 28 == day - 1`), so late upstream
+  corrections arrive about monthly. Nothing is swept on days 29-31, and a failed
+  day's slice waits for the next month.
+
+A 400 or an empty 200 is recorded in `meta.fanout_misses` after the load commits
+(`source` = `play_stats` or `win_probability`). `metrics_wp` still requests only
+games without rows, capped at 300 a run. On the unattended path it also holds
+older empty games until their retry is due; explicit runs request them anyway,
+behind the never-tried games. Loaded win-probability games are never re-fetched.
+
+To pick up corrections sooner than the sweep does:
+
+- One season, in full:
+  `python scripts/load_season.py --season 2026 --sources stats:play_stats`
+  (about 3,830 calls).
+- The same in CI: push a `deploy/**` branch whose `deploy-manifest.json` has
+  `{"action": "backfill", "backfill": {"start": 2026, "end": 2026, "sources": "stats:play_stats"}}`.
+- Older seasons: create a new `scripts/backfill_refresh.py` campaign and run it
+  by name; the schedule is pinned to the August 2026 campaign.
+- The sweep stops once a season is final, so run the one-season command once in
+  early February.
+
+Each non-dry load also logs CFBD's remaining quota, monthly limit and reset time from
+`/info`. It is log-only, cannot fail the load, and is skipped when
+`CFBD_QUOTA_MODE=durable`.
 
 **Where the per-game fan-out actually lives:** `stats`, not `plays`. `plays` is
 year+week (16 calls/season). The `stats` source's `play_stats` resource issues one
-`/plays/stats` call **per game** (~1,640/season) and `rosters` one per team, which
-is the cost that exhausted the quota. `play_stats` now requests **completed games
+`/plays/stats` call **per game** (~3,830 completed games a season in a full
+fetch; see the per-game skip above for the daily path) and `rosters` one per team,
+which is the cost that exhausted the quota. `play_stats` requests **completed games
 only** -- an unplayed game has no play stats, and from 2026-08-01 (when
 `get_current_season()` rolled to 2026, a season that is not final, so nothing was
 skipped) the daily load walked all 1,638 *scheduled* 2026 games every day, was

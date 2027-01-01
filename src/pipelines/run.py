@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import sys
+from datetime import UTC, datetime
 from typing import NoReturn
 
 import dlt
@@ -28,6 +29,7 @@ from .sources.rosters import rosters_source
 from .sources.rushing import rushing_source
 from .sources.stats import stats_source
 from .sources.wepa import wepa_source
+from .utils.game_fanout import FanoutGame, FanoutPlan, plan_game_fanout
 from .utils.rate_limiter import get_rate_limiter
 from .utils.request_outcomes import request_failure_summary
 
@@ -398,16 +400,80 @@ def run_plays_pipeline(years: list[int] | None = None, mode: str = "incremental"
     return info
 
 
+_PLAY_STATS_GAMES_QUERY = """
+    SELECT id, season, start_date,
+           (home_classification = 'fbs' OR away_classification = 'fbs') IS TRUE
+    FROM core.games
+    WHERE completed = true AND season = ANY(%s)
+"""
+
+_PLAY_STATS_LOADED_QUERY = """
+    SELECT g.id
+    FROM core.games g
+    WHERE g.season = ANY(%s)
+      AND g.completed = true
+      AND EXISTS (SELECT 1 FROM stats.play_stats s WHERE s.game_id = g.id)
+"""
+
+
+def _plan_play_stats_games(seasons: list[int]) -> FanoutPlan:
+    """Which games play_stats should request: see utils/game_fanout.py.
+
+    Keeps lower-division games, which consumers read.
+    """
+    import psycopg2
+
+    conn = psycopg2.connect(_metrics_wp_db_url())
+    conn.autocommit = True  # each statement stands alone; no transaction to poison on error
+    try:
+        with conn.cursor() as cur:
+            cur.execute(_PLAY_STATS_GAMES_QUERY, (seasons,))
+            games = [FanoutGame(*row) for row in cur.fetchall()]
+            loaded = {
+                row[0]
+                for row in _fetch_rows_or_empty(
+                    cur, _PLAY_STATS_LOADED_QUERY, (seasons,), "stats.play_stats"
+                )
+            }
+            attempts = _fetch_fanout_attempts(cur, "play_stats")
+    finally:
+        conn.close()
+
+    plan = plan_game_fanout(
+        games,
+        loaded,
+        attempts,
+        now=datetime.now(UTC),
+        refetch_recent=True,
+        sweep=True,
+        honor_misses=True,
+    )
+    logger.info(
+        f"play_stats: requesting {len(plan.game_ids)} of {len(games)} completed games "
+        f"in {seasons} ({len(loaded)} already loaded; {plan.summary()})"
+    )
+    return plan
+
+
 def run_stats_pipeline(
     years: list[int] | None = None,
     mode: str = "incremental",
     only: list[str] | None = None,
+    skip_loaded_games: bool = False,
 ):
     """Run the stats data pipeline.
 
     `only` restricts the run to named resources -- see stats_source: the
     source's cost is dominated by play_stats, which is one request per game.
+
+    `skip_loaded_games` (the unattended daily path) narrows play_stats to the
+    games worth requesting, read from core.games, and records the ones that
+    answer with nothing in meta.fanout_misses. Without it play_stats re-fetches
+    every completed game in `years`. Requires `years`.
     """
+    if skip_loaded_games and years is None:
+        raise ValueError("skip_loaded_games requires explicit years")
+
     years_str = f"years={years}" if years else f"mode={mode}"
     only_str = f", only={only}" if only else ""
     print(f"\n=== Loading Stats Data ({years_str}{only_str}) ===\n")
@@ -418,8 +484,27 @@ def run_stats_pipeline(
         dataset_name="stats",
     )
 
-    source = stats_source(years=years, mode=mode, only=only)
+    game_ids = None
+    if skip_loaded_games and (only is None or "play_stats" in only):
+        game_ids = _plan_play_stats_games(years).game_ids
+    misses: list[int] = []
+    empties: list[int] = []
+
+    source = stats_source(
+        years=years,
+        mode=mode,
+        only=only,
+        play_stats_game_ids=game_ids,
+        play_stats_misses=misses,
+        play_stats_empties=empties,
+    )
     info = pipeline.run(source)
+
+    # Only after the load committed: a failed run must retry these games.
+    _record_fanout_misses(
+        "play_stats",
+        [(str(gid), 400) for gid in misses] + [(str(gid), 200) for gid in empties],
+    )
 
     print(f"\nLoad info: {info}")
 
@@ -951,7 +1036,8 @@ def _metrics_wp_db_url() -> str:
 # starts truncating, and recency is the best available proxy for "CFBD actually
 # has win-probability data for this game".
 _METRICS_WP_GAMES_QUERY = """
-    SELECT id, season
+    SELECT id, season, start_date,
+           (home_classification = 'fbs' OR away_classification = 'fbs') IS TRUE
     FROM core.games
     WHERE completed = true
       AND home_points IS NOT NULL
@@ -991,6 +1077,7 @@ def run_metrics_wp_pipeline(
     seasons: list[int] | None = None,
     batch_size: int = 50,
     max_games: int | None = MAX_WP_GAMES_PER_RUN,
+    honor_misses: bool = False,
 ) -> dict:
     """Load in-game win probability for completed games missing it.
 
@@ -1008,6 +1095,11 @@ def run_metrics_wp_pipeline(
     50, mirroring run_game_stats_weekly's proven batch size for staying under
     Supabase's statement timeout).
 
+    A game that answers 400, 404 or an empty 200 is recorded in
+    meta.fanout_misses under source "win_probability". utils/game_fanout.py
+    orders the missing games using that ledger, and holds the ones not yet due
+    for a retry when `honor_misses` is set. Loaded games are never re-fetched.
+
     Budget math (Tier 4 = 125,000 calls/month, see docs/pipeline-manifest.md
     and src/pipelines/utils/rate_limiter.py): one call per missing game.
     Full 2014+ backfill is ~12,000 completed FBS games -> ~12K calls, a
@@ -1022,14 +1114,19 @@ def run_metrics_wp_pipeline(
             to the current season (matches every other run_*_pipeline's
             incremental default).
         batch_size: Games per pipeline.run() call.
-        max_games: Ceiling on games fetched this run (one API call each), newest
-            first. None disables the cap for a deliberate full backfill. See
-            MAX_WP_GAMES_PER_RUN for why the default is not None.
+        max_games: Ceiling on games fetched this run (one API call each), in
+            plan_game_fanout order. None disables the cap for a deliberate full
+            backfill. See MAX_WP_GAMES_PER_RUN for why the default is not None.
+        honor_misses: Leave out older games whose retry is not due yet (the
+            unattended daily path). False requests every missing game, as an
+            explicit run always has.
 
     Returns:
         Summary dict: seasons, games considered, `missing` (the FULL backlog,
-        not the capped slice), `loaded_this_run`, `deferred`, batches run,
-        `rows_written`, and the list of dlt LoadInfo objects (one per batch).
+        not the capped slice), `held_by_ledger` (part of `missing`, not due for
+        a retry), `loaded_this_run`, `deferred` (eligible but over the cap),
+        batches run, `rows_written`, and the list of dlt LoadInfo objects (one
+        per batch).
     """
     import psycopg2
     import psycopg2.errors
@@ -1046,7 +1143,7 @@ def run_metrics_wp_pipeline(
     try:
         with conn.cursor() as cur:
             cur.execute(_METRICS_WP_GAMES_QUERY, (seasons,))
-            candidate_games = cur.fetchall()  # [(game_id, season), ...]
+            candidate_games = [FanoutGame(*row) for row in cur.fetchall()]
 
             try:
                 cur.execute(_METRICS_WP_EXISTING_QUERY, (seasons,))
@@ -1056,31 +1153,43 @@ def run_metrics_wp_pipeline(
                 # successful load) -- treat as "nothing loaded", not an error.
                 logger.info("metrics.win_probability does not exist yet; treating as empty")
                 existing_ids = set()
+
+            attempts = _fetch_fanout_attempts(cur, "win_probability")
     finally:
         conn.close()
 
-    missing = [(gid, season) for gid, season in candidate_games if gid not in existing_ids]
-    total_missing = len(missing)
+    plan = plan_game_fanout(
+        candidate_games,
+        existing_ids,
+        attempts,
+        now=datetime.now(UTC),
+        refetch_recent=False,
+        sweep=False,
+        honor_misses=honor_misses,
+    )
+    total_missing = sum(1 for game in candidate_games if game.game_id not in existing_ids)
+    held = plan.counts["held"]
+    game_ids = plan.game_ids
 
     # Bound the run. Reported, never silent: a truncated backlog that looked
     # like a completed one is how "2,517 missing" went unnoticed for months.
     deferred = 0
-    if max_games is not None and total_missing > max_games:
-        deferred = total_missing - max_games
-        missing = missing[:max_games]
+    if max_games is not None and len(game_ids) > max_games:
+        deferred = len(game_ids) - max_games
+        game_ids = game_ids[:max_games]
 
-    game_seasons = dict(missing)
-    game_ids = [gid for gid, _ in missing]
+    game_seasons = {game.game_id: game.season for game in candidate_games}
 
     print(
         f"  {len(candidate_games)} completed games in {seasons}, "
         f"{len(existing_ids)} already have win probability, "
-        f"{total_missing} missing"
+        f"{total_missing} missing, {held} held by the miss ledger"
     )
+    logger.info(f"win_probability selection: {plan.summary()}")
     if deferred:
         msg = (
             f"  Backlog capped at {max_games} game(s) this run; {deferred} deferred "
-            f"to a later run (newest first). Re-run to continue draining."
+            f"to a later run. Re-run to continue draining."
         )
         print(msg)
         logger.info(msg.strip())
@@ -1090,7 +1199,8 @@ def run_metrics_wp_pipeline(
         return {
             "seasons": seasons,
             "candidates": len(candidate_games),
-            "missing": 0,
+            "missing": total_missing,
+            "held_by_ledger": held,
             "loaded_this_run": 0,
             "deferred": 0,
             "batches": 0,
@@ -1111,6 +1221,7 @@ def run_metrics_wp_pipeline(
             "seasons": seasons,
             "candidates": len(candidate_games),
             "missing": total_missing,
+            "held_by_ledger": held,
             "loaded_this_run": 0,
             "deferred": deferred,
             "batches": 0,
@@ -1132,8 +1243,15 @@ def run_metrics_wp_pipeline(
     try:
         for i, game_batch in enumerate(batches, 1):
             print(f"\n  --- Batch {i}/{len(batches)}: {len(game_batch)} games ---")
-            source = metrics_wp_source(game_ids=game_batch, game_seasons=game_seasons)
+            batch_misses: list[tuple[int, int]] = []
+            source = metrics_wp_source(
+                game_ids=game_batch, game_seasons=game_seasons, misses=batch_misses
+            )
             info = pipeline.run(source)
+            # Only after the batch committed: a failed batch retries its games.
+            _record_fanout_misses(
+                "win_probability", [(str(gid), code) for gid, code in batch_misses]
+            )
             all_info.append(info)
             normalize_info = pipeline.last_trace.last_normalize_info
             if normalize_info is not None:
@@ -1149,6 +1267,7 @@ def run_metrics_wp_pipeline(
         "seasons": seasons,
         "candidates": len(candidate_games),
         "missing": total_missing,
+        "held_by_ledger": held,
         "loaded_this_run": len(game_ids),
         "deferred": deferred,
         "batches": len(batches),
@@ -1258,6 +1377,20 @@ def _fetch_recent_fanout_misses(cur, source: str) -> set[str]:
         "meta.fanout_misses",
     )
     return {row[0] for row in rows}
+
+
+_FANOUT_ATTEMPTS_QUERY = """
+    SELECT key, last_attempt_at FROM meta.fanout_misses WHERE source = %s
+"""
+
+
+def _fetch_fanout_attempts(cur, source: str) -> dict[int, datetime]:
+    """Game id -> last miss for a per-game source ('play_stats' |
+    'win_probability'). The retry policy is utils/game_fanout.py's, so no age
+    filter here. A missing table (migration 056) means nothing is held back.
+    """
+    rows = _fetch_rows_or_empty(cur, _FANOUT_ATTEMPTS_QUERY, (source,), "meta.fanout_misses")
+    return {int(key): last_attempt_at for key, last_attempt_at in rows}
 
 
 _FANOUT_MISS_UPSERT_SQL = """

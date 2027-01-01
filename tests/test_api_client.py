@@ -296,6 +296,18 @@ class TestTransientRetries:
         assert client._consecutive_rate_limited == CFBDClient.MAX_RETRIES + 1
         client.close()
 
+    @pytest.mark.parametrize("failure", ["502", "timeout"])
+    def test_transient_retries_zero_makes_one_attempt(self, failure):
+        error = self._server_error(502) if failure == "502" else httpx.ReadTimeout("read timed out")
+        client = CFBDClient(api_key="test-key", breaker=RateLimitBreaker())
+        with patch.object(client._client, "get", side_effect=error) as mock_get:
+            with patch("src.pipelines.utils.api_client.time.sleep") as mock_sleep:
+                with pytest.raises(type(error)):
+                    client.get("/info", retries=0, transient_retries=0)
+        assert mock_get.call_count == 1
+        mock_sleep.assert_not_called()
+        client.close()
+
     def test_4xx_is_never_retried(self):
         client = CFBDClient(api_key="test-key")
         r = MagicMock()

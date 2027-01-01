@@ -78,6 +78,10 @@ survive, one of them structural.
   The DB set-difference pattern already used by `run_metrics_wp_pipeline`
   (`src/pipelines/run.py:535-539`) applies directly and would cut the
   in-season daily cost as well.
+  *Update:* addressed for the unattended daily path, with a 7-day re-fetch
+  window, a retry ledger and a monthly correction sweep
+  (`src/pipelines/utils/game_fanout.py`). Explicit `--season` runs still
+  re-fetch the whole season.
 - F3 (P2). **The daily workflow never surfaces quota.** No step prints
   `--status` or compares the run's actual calls to `ESTIMATED_CALLS`
   (`verify_load.py` makes one API call and asserts nothing about budget).

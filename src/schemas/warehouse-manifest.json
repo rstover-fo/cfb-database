@@ -75,6 +75,11 @@
       "id": "warehouse.marts.074",
       "path": "src/schemas/migrations/074_player_game_epa_window.sql",
       "kind": "immutable"
+    },
+    {
+      "id": "warehouse.source.076",
+      "path": "src/schemas/migrations/076_fanout_miss_game_sources.sql",
+      "kind": "immutable"
     }
   ]
 }

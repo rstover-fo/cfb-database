@@ -176,6 +176,59 @@ class TestPlayStatsGameIdsMissTracking:
 
             assert results == []
 
+    def test_empties_are_kept_apart_from_misses(self):
+        from src.pipelines.sources.stats import play_stats_resource
+
+        with (
+            patch("src.pipelines.sources.stats.get_client") as mock_get_client,
+            patch("src.pipelines.sources.stats.make_request") as mock_make_request,
+        ):
+            mock_get_client.return_value = MagicMock()
+            mock_make_request.side_effect = [_http_error(400), []]
+
+            misses: list[int] = []
+            empties: list[int] = []
+            list(play_stats_resource(game_ids=[1, 2], misses=misses, empties=empties))
+
+            assert misses == [1]
+            assert empties == [2]
+
+    def test_source_passes_the_id_list_and_collectors_through(self):
+        from src.pipelines.sources.stats import stats_source
+
+        with (
+            patch("src.pipelines.sources.stats.get_client") as mock_get_client,
+            patch("src.pipelines.sources.stats.make_request") as mock_make_request,
+        ):
+            mock_get_client.return_value = MagicMock()
+            mock_make_request.return_value = []
+            empties: list[int] = []
+
+            source = stats_source(
+                years=[2026],
+                only=["play_stats"],
+                play_stats_game_ids=[7],
+                play_stats_misses=[],
+                play_stats_empties=empties,
+            )
+            list(source)
+
+            assert empties == [7]
+            assert [call.args[1] for call in mock_make_request.call_args_list] == ["/plays/stats"]
+
+    def test_empty_id_list_makes_no_requests(self):
+        from src.pipelines.sources.stats import stats_source
+
+        with (
+            patch("src.pipelines.sources.stats.get_client") as mock_get_client,
+            patch("src.pipelines.sources.stats.make_request") as mock_make_request,
+        ):
+            mock_get_client.return_value = MagicMock()
+
+            list(stats_source(years=[2026], only=["play_stats"], play_stats_game_ids=[]))
+
+            mock_make_request.assert_not_called()
+
 
 class TestStatsSourceResourceComposition:
     def test_default_resources_include_new_additions(self):

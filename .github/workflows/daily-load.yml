@@ -19,8 +19,10 @@ run-name: ${{ inputs.season && format('Daily Season Load (season {0})', inputs.s
 # accepted for now (see docs/solutions/best-practices/2026-07-28-cfbd-api-usage-audit.md
 # F1). Estimated daily cost against the 125K/month Tier 4 budget
 # (.dlt/config.toml): off-season ~730 calls/day (~22K/month, immutable-season
-# skip active); in-season worst case ~2,430 calls/day (~73K/month), dominated
-# by the per-game /plays/stats fan-out (audit F2).
+# skip active). While a season is not final the `stats` source is about 420
+# calls/day: /plays/stats covers the last 7 days, older games still lacking
+# rows when a retry is due, and a 1/28 correction sweep of the rest
+# (src/pipelines/utils/game_fanout.py).
 
 on:
   # The cron is the fallback: infra/scheduler/ dispatches this workflow on time,

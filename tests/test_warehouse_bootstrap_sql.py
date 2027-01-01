@@ -366,7 +366,8 @@ def _assert_fixture_and_access(conn):
         )
     _assert_denied(conn, "analyst_ro", "SELECT * FROM features.training_fits")
     _assert_denied(conn, "analyst_ro", "SELECT * FROM marts.team_season_trajectory")
-    for role in CALLER_ROLES:
+    _assert_denied(conn, "analyst_ro", "SELECT public.run_analyst_query('SELECT 1')")
+    for role in PUBLIC_CALLER_ROLES:
         _assert_denied(
             conn,
             role,

@@ -147,6 +147,17 @@ Limits:
 - A run that overlaps a deploy can report a half-applied state, or fail if a
   view is dropped mid-read; rerun it.
 
+## Changing `public.run_analyst_query`
+
+Change this function only through a new managed migration listed in both
+manifests. Do not apply it with a file run, and do not grant
+`analyst_query_owner` to another role. The migration role has no lasting
+rights over the function, so follow the bridge pattern in
+`src/schemas/migrations/086_analyst_query_definer.sql`: grant the owner role to
+`service_role` and `CREATE` on `public` to the owner, make the change, then
+revoke both in the same transaction and assert the catalog state. After a
+deploy, run `src/schemas/public/validation_run_analyst_query.sql`.
+
 ## Materialized view refresh safeguards
 
 `scripts/refresh_marts.py` sets session `statement_timeout` and `lock_timeout`

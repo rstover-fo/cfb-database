@@ -8,6 +8,7 @@ Usage:
     python scripts/refresh_marts.py --schema analytics # Only analytics schema
     python scripts/refresh_marts.py --dry-run          # Print SQL without executing
     python scripts/refresh_marts.py --views marts.house_elo,marts.house_elo_game
+    python scripts/refresh_marts.py --exclude marts.play_epa  # Already refreshed
     python scripts/refresh_marts.py --changed ratings.sdv_ratings_weekly --dry-run
     python scripts/refresh_marts.py --views marts.house_elo_game --require-receipts
     python scripts/refresh_marts.py --statement-timeout-seconds 2700 --lock-timeout-seconds 300
@@ -434,6 +435,7 @@ def refresh_marts(
     require_receipts: bool = False,
     statement_timeout_seconds: int = 2700,
     lock_timeout_seconds: int = 300,
+    exclude: list[str] | None = None,
 ) -> int:
     """Refresh selected SQL descendants; return failed plus blocked count.
 
@@ -441,17 +443,20 @@ def refresh_marts(
     are assumed current, as with the existing targeted refresh contract.
     Changed relations must already be committed; their SQL descendants are
     selected automatically. This does not execute ingestion or compute jobs.
+    Excluded views are dropped from the selection and assumed current.
     statement_timeout_seconds and lock_timeout_seconds bound this session
     and must be positive.
     """
     _require_positive_seconds("statement_timeout_seconds", statement_timeout_seconds)
     _require_positive_seconds("lock_timeout_seconds", lock_timeout_seconds)
     try:
-        plan = REFRESH_GRAPH.plan(views=views, changed=changed, schema=schema)
+        plan = REFRESH_GRAPH.plan(views=views, changed=changed, schema=schema, exclude=exclude)
     except ValueError as exc:
         logger.error("Invalid refresh plan: %s", exc)
         return 1
     views = list(plan.views)
+    if exclude:
+        logger.info("Excluding %s", ", ".join(exclude))
     if require_receipts:
         try:
             _validate_receipt_refresh_plan(plan.views)
@@ -582,6 +587,10 @@ def main() -> None:
         help="Committed relations; refresh SQL descendants (overrides --schema)",
     )
     parser.add_argument(
+        "--exclude",
+        help="Comma-separated registered matviews to leave out of the selection",
+    )
+    parser.add_argument(
         "--require-receipts",
         action="store_true",
         help="Require atomic generation validation/publication (marts.house_elo_game only)",
@@ -606,6 +615,12 @@ def main() -> None:
         [v.strip() for v in args.views.split(",") if v.strip()] if args.views is not None else None
     )
 
+    exclude_list = (
+        [v.strip() for v in args.exclude.split(",") if v.strip()]
+        if args.exclude is not None
+        else None
+    )
+
     failures = refresh_marts(
         schema=args.schema,
         concurrently=not args.no_concurrent,
@@ -617,6 +632,7 @@ def main() -> None:
         require_receipts=args.require_receipts,
         statement_timeout_seconds=args.statement_timeout_seconds,
         lock_timeout_seconds=args.lock_timeout_seconds,
+        exclude=exclude_list,
     )
     sys.exit(failures)
 

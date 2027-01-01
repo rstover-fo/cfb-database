@@ -8,6 +8,8 @@ import subprocess
 
 import yaml
 
+from src.pipelines.utils.refresh_plan import REFRESH_GRAPH
+
 ROOT = pathlib.Path(__file__).parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
@@ -73,12 +75,14 @@ def test_daily_verification_waits_for_load_and_flat_files() -> None:
     assert workflow["jobs"]["flat_files"] == {
         "name": "Load flat-file sources",
         "needs": "load",
+        "if": "${{ !cancelled() && needs.load.result != 'skipped' }}",
         "uses": "./.github/workflows/flat-files.yml",
+        "with": {"skip_consumer_refresh": "${{ needs.load.outputs.marts_refreshed != 'true' }}"},
         "secrets": {"SUPABASE_DB_URL": "${{ secrets.SUPABASE_DB_URL }}"},
     }
     assert workflow["jobs"]["load"]["needs"] == "guard"
-    assert workflow["jobs"]["verify"]["needs"] == "flat_files"
-    assert workflow["jobs"]["recaps"]["needs"] == "verify"
+    assert workflow["jobs"]["verify"]["needs"] == ["load", "flat_files"]
+    assert workflow["jobs"]["recaps"]["needs"] == ["load", "verify"]
     assert _step(workflow, "verify", "Verify load")["env"] == {
         "SEASON_INPUT": "${{ inputs.season }}"
     }
@@ -88,14 +92,13 @@ def test_daily_refreshes_crossvalidation_after_adjusted_epa() -> None:
     workflow = _workflow("daily-load.yml")
     steps = workflow["jobs"]["load"]["steps"]
     refresh_index = next(
-        index
-        for index, step in enumerate(steps)
-        if step.get("name") == "Refresh Tier 2 + Tier 3 marts"
+        index for index, step in enumerate(steps) if step.get("name") == "Refresh remaining marts"
     )
-    refresh = steps[refresh_index]["run"]
-    views = refresh.split("--views ", 1)[1].split(",")
+    # This refresh is registry-ordered; it excludes only the compute inputs.
+    excluded = workflow["jobs"]["load"]["env"]["COMPUTE_INPUT_MARTS"].split(",")
+    views = REFRESH_GRAPH.plan(exclude=excluded).views
 
-    assert views.index("marts.epa_crossvalidation") == views.index("marts.team_adjusted_epa") + 1
+    assert views.index("marts.epa_crossvalidation") > views.index("marts.team_adjusted_epa")
     adjusted_epa_index = next(
         index for index, step in enumerate(steps) if step.get("name") == "Refit adjusted EPA"
     )

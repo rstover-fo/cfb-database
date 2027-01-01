@@ -175,6 +175,51 @@ ALTER ROLE postgres SET client_connection_check_interval = '10s';
 The operator applies that setting on the database. This repository does not
 apply it, and it has not been applied.
 
+## Daily load failure isolation
+
+A failed mart or source no longer cancels the rest of the daily run. The run
+still ends red and opens or updates its failure issue.
+
+The `load` job runs in this order:
+
+1. `load_season.py --skip-refresh` loads the sources and reports each source's
+   status to the workflow.
+2. The compute-input marts refresh, one call each: `marts.play_epa`,
+   `marts.returning_production` and `marts.team_wepa_season`
+   (`COMPUTE_INPUT_MARTS`). `tests/test_daily_load_workflow.py` fails if a
+   compute script reads a mart that is not in that list.
+3. Compute runs only if `games`, `plays` and `stats` loaded (or were skipped
+   because the season is finished) and all three input marts refreshed.
+4. The remaining marts refresh, including after a failed load or compute step.
+   `--exclude` skips each input mart that already succeeded. An input mart that
+   failed is retried here. After a failed compute step it also skips the marts
+   built on compute output (`COMPUTE_OUTPUT_MARTS`), because a compute table can
+   be half written. They keep their previous contents until a later run. The same
+   test checks that list against what compute writes.
+
+Flat files skip their `marts.epa_crossvalidation` refresh (the
+`skip_consumer_refresh` input) when a mart refresh failed or was held back, so it
+does not mix old and new rows. Standalone flat-file runs are unchanged.
+
+Flat files and verification run unless the workflow is cancelled. Recaps are
+written once, so they also require every source to have loaded, the compute
+inputs to be ready and verification to pass. A failed downstream mart does not
+block them.
+
+A passing run on the default branch comments on and closes its open failure
+issue:
+
+| Issue | Closed by |
+|---|---|
+| Daily season load failing | Load and verification both pass, without a `season` input |
+| Nightly recap generation failing | The recaps job passes, without `recap_limit` |
+| Flat-file load failures | A `--due` load that confirmed at least one source (loaded, hash-skip or archiver gap), without `source`, `seasons`, a receipt canary action or a skipped consumer refresh |
+| Historical refresh failing | A scheduled run that refreshed games or finalized, unless the issue lists games awaiting `--requeue-no-data` |
+
+A run with nothing to do leaves the issue open: a flat-file run with nothing
+due, or a historical run whose campaign is already complete. An issue that lists
+`--requeue-no-data` games stays open until someone closes it.
+
 ## Player game EPA refresh plan
 
 `REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa` ran past the
@@ -227,6 +272,8 @@ refresh, allowing a failed refresh to be
 retried without reloading unchanged files.
 
 The final daily refresh includes crossvalidation after `marts.team_adjusted_epa`.
+See [Daily load failure isolation](#daily-load-failure-isolation) for which
+stages run after a failure.
 The `pipeline_run` coach-tenure backfill refreshes `marts.coach_tenures` after
 loading; `metrics_ppa_predicted` still has no mart refresh. Direct script calls
 do not acquire these workflow dependencies automatically. See the

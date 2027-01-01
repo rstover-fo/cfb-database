@@ -563,6 +563,21 @@ def _fetch_target_display(spec: FlatFileSpec, file_override: str | None, season:
     return "<requires --file>"
 
 
+def _report_checked_sources(results: list[dict]) -> None:
+    """Opt-in step output: how many sources were confirmed current this run.
+
+    Failed, stale and unpublished sources get no freshness stamp and stay due,
+    so a run that confirms no source is no evidence of recovery. Writes only
+    when FLAT_FILE_REPORT_CHECKED is set inside Actions.
+    """
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not (path and os.environ.get("FLAT_FILE_REPORT_CHECKED")):
+        return
+    checked = sum(r["status"] in ("loaded", "skipped_hash", "gap") for r in results)
+    with open(path, "a", encoding="utf-8") as output:
+        output.write(f"checked_sources={checked}\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -671,6 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         for name in names
     ]
+    _report_checked_sources(results)
 
     print(f"\n{'=' * 60}")
     print("Flat-File Load Summary")

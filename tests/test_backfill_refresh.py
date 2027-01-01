@@ -541,8 +541,11 @@ class TestFetchUnfinalized:
 
 
 class TestFinalizeCampaign:
-    def test_all_zero_advances_watermark_and_commits(self, monkeypatch):
+    def test_all_zero_advances_watermark_and_commits(self, monkeypatch, tmp_path):
         from scripts import compute_adjusted_epa, compute_adjusted_epa_week, refresh_marts
+
+        output = tmp_path / "outputs"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
 
         monkeypatch.setattr(compute_adjusted_epa, "compute_seasons", lambda seasons: 0)
         monkeypatch.setattr(compute_adjusted_epa_week, "compute_seasons", lambda seasons: 0)
@@ -559,6 +562,8 @@ class TestFinalizeCampaign:
         assert "UPDATE meta.refresh_campaigns" in sql
         assert "last_finalized_at" in sql
         assert params == (watermark, "camp-1")
+        # A finalize-only run counts as real work for the issue close step.
+        assert output.read_text() == "drain_did_work=true\n"
 
     def test_any_nonzero_failure_skips_update_and_returns_false(self, monkeypatch):
         from scripts import compute_adjusted_epa, compute_adjusted_epa_week, refresh_marts
@@ -1333,6 +1338,34 @@ class TestOct24NoDataPathRegression:
 
 
 def test_main_exit_code_maps_outage(monkeypatch):
+    assert _run_main(monkeypatch, {"status": "outage", "bad_data_game_ids": [1]}) == [1]
+
+
+@pytest.mark.parametrize(
+    ("result", "did_work"),
+    [
+        ({"status": "already_complete"}, False),
+        ({"status": "not_created"}, False),
+        ({"status": "ok", "loaded": 0}, False),
+        ({"status": "ok", "loaded": 5}, True),
+        # loaded counts attempted games, so an all-miss run refreshed nothing.
+        ({"status": "ok", "loaded": 5, "no_data": 5}, False),
+        ({"status": "ok", "loaded": 5, "no_data": 4}, True),
+    ],
+)
+def test_main_reports_drain_work_only_when_games_refreshed(monkeypatch, tmp_path, result, did_work):
+    """A no-op scheduled run must not close the historical failure issue."""
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+    assert _run_main(monkeypatch, result) == [0]
+
+    written = output.read_text() if output.exists() else ""
+    assert written == ("drain_did_work=true\n" if did_work else "")
+
+
+def _run_main(monkeypatch, result: dict) -> list[int]:
+    """Run main() with run_campaign stubbed to `result`; return the exit codes."""
     import psycopg2
 
     from scripts import backfill_refresh
@@ -1344,11 +1377,7 @@ def test_main_exit_code_maps_outage(monkeypatch):
         raise SystemExit(code)
 
     monkeypatch.setattr(backfill_refresh.sys, "exit", fake_exit)
-    monkeypatch.setattr(
-        backfill_refresh,
-        "run_campaign",
-        lambda *a, **k: {"status": "outage", "bad_data_game_ids": [1]},
-    )
+    monkeypatch.setattr(backfill_refresh, "run_campaign", lambda *a, **k: result)
     monkeypatch.setattr(backfill_refresh, "get_db_url", lambda: "postgresql://local/test")
     monkeypatch.setattr(psycopg2, "connect", lambda url: _FakeConn(rows=[]))
 
@@ -1388,4 +1417,4 @@ def test_main_exit_code_maps_outage(monkeypatch):
     with pytest.raises(SystemExit):
         backfill_refresh.main()
 
-    assert exits == [1]
+    return exits

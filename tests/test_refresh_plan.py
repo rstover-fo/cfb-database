@@ -323,7 +323,34 @@ def test_dry_run_invalid_and_noop_never_resolve_database(monkeypatch, capsys):
     assert runner.refresh_marts(changed=["core.unused"]) == 0
 
 
-@pytest.mark.parametrize("option", ["--views", "--changed"])
+def test_exclude_removes_views_and_keeps_their_descendants():
+    assert graph().plan(exclude=["marts.parent"]).views == (
+        "marts.middle",
+        "marts.leaf",
+        "marts.independent",
+    )
+    assert graph().plan(
+        views=["marts.leaf", "marts.parent"], exclude=["marts.parent", "marts.independent"]
+    ).views == ("marts.leaf",)
+    assert graph().plan(views=["marts.leaf"], exclude=["marts.leaf"]).views == ()
+
+
+@pytest.mark.parametrize("exclude", [["marts.missing"], ["core.input"], []])
+def test_invalid_exclude(exclude):
+    with pytest.raises(ValueError):
+        graph().plan(exclude=exclude)
+
+
+def test_bad_exclude_never_resolves_the_database(monkeypatch):
+    def forbidden():
+        pytest.fail("must not resolve database")
+
+    monkeypatch.setattr(runner, "get_db_url", forbidden)
+    assert runner.refresh_marts(exclude=["marts.missing"]) == 1
+    assert runner.refresh_marts(views=["marts.play_epa"], exclude=["marts.play_epa"]) == 0
+
+
+@pytest.mark.parametrize("option", ["--views", "--changed", "--exclude"])
 def test_cli_empty_selection_does_not_refresh_all(monkeypatch, option):
     monkeypatch.setattr("sys.argv", ["refresh_marts.py", option, "", "--dry-run"])
     with pytest.raises(SystemExit) as exit_info:

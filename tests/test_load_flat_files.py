@@ -632,3 +632,47 @@ class TestLastCheckedSqlDrift:
         captured = self._run(monkeypatch)
         query = " ".join(captured["query"].split())
         assert "'failed'" not in query
+
+
+# ---------------------------------------------------------------------------
+# Step output read by the flat-file issue close step
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("statuses", "checked"),
+    [
+        ([], 0),
+        (["not_published", "no_op_offseason", "failed"], 0),
+        (["loaded", "skipped_hash", "gap", "not_published"], 3),
+    ],
+)
+def test_checked_sources_output(monkeypatch, tmp_path, statuses, checked):
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("FLAT_FILE_REPORT_CHECKED", "1")
+
+    load_flat_files._report_checked_sources([{"status": status} for status in statuses])
+
+    assert output.read_text() == f"checked_sources={checked}\n"
+
+
+def test_checked_sources_output_is_opt_in(monkeypatch, tmp_path):
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.delenv("FLAT_FILE_REPORT_CHECKED", raising=False)
+
+    load_flat_files._report_checked_sources([{"status": "loaded"}])
+
+    assert not output.exists()
+
+
+def test_main_with_nothing_due_reports_zero_checked(monkeypatch, tmp_path):
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("FLAT_FILE_REPORT_CHECKED", "1")
+    monkeypatch.setattr(load_flat_files, "_planned_sources", lambda *a, **k: [])
+
+    assert load_flat_files.main(["--due"]) == 0
+
+    assert output.read_text() == "checked_sources=0\n"

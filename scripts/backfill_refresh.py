@@ -639,6 +639,19 @@ def run_batch(
     return info, misses, report
 
 
+def report_drain_work() -> None:
+    """Step output telling the workflow this run refreshed games or finalized.
+
+    A no-op run writes nothing, so it cannot close an open failure issue.
+    """
+    import os
+
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if output_path:
+        with open(output_path, "a", encoding="utf-8") as fh:
+            fh.write("drain_did_work=true\n")
+
+
 def report_partial_bad_data(result: dict) -> None:
     """Surface partial bad-data game ids to GitHub Actions when the run exits 0."""
     import os
@@ -746,6 +759,7 @@ def finalize_campaign(conn, campaign: str, seasons: list[int], watermark: dateti
         )
     conn.commit()
     print(f"Finalize OK. last_finalized_at advanced to {watermark}.")
+    report_drain_work()
     return True
 
 
@@ -1248,6 +1262,9 @@ def main() -> None:
     # A failed finalize (adjusted-EPA refit or mart refresh) or a confirmed
     # CFBD outage must fail the run -- PR #75 F7 / advanced-box health.
     report_partial_bad_data(result)
+    # "loaded" counts attempted games; the no_data ones refreshed nothing.
+    if result.get("loaded", 0) > result.get("no_data", 0):
+        report_drain_work()
     sys.exit(1 if result.get("status") in {"finalize_failed", "outage"} else 0)
 
 

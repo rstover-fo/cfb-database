@@ -12,8 +12,25 @@ import yaml
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/flat-files.yml"
 
 
+CONSUMER_REFRESH_IF = (
+    "${{ inputs.receipt_canary_action == 'none' && !inputs.skip_consumer_refresh && "
+    "!cancelled() && (steps.load_flat_files.outcome == 'success' || "
+    "steps.load_flat_files.outcome == 'failure') }}"
+)
+
+
 def workflow():
     return yaml.safe_load(WORKFLOW.read_text())
+
+
+def test_consumer_refresh_skip_is_opt_in_and_only_for_callers():
+    """Standalone runs never set the input, so they refresh as before."""
+    triggers = workflow()[True]
+    declared = triggers["workflow_call"]["inputs"]["skip_consumer_refresh"]
+    assert declared["type"] == "boolean"
+    assert declared["default"] is False
+    assert declared["required"] is False
+    assert "skip_consumer_refresh" not in triggers["workflow_dispatch"]["inputs"]
 
 
 def test_flat_file_workflow_is_reusable_and_keeps_manual_backfills():
@@ -197,11 +214,7 @@ def test_canary_is_excluded_from_legacy_refresh_and_failure_issue():
     assert by_name["Run source receipt canary"]["if"] == (
         "${{ inputs.receipt_canary_action != 'none' }}"
     )
-    assert by_name["Refresh external-rating consumers"]["if"] == (
-        "${{ inputs.receipt_canary_action == 'none' && !cancelled() && "
-        "(steps.load_flat_files.outcome == 'success' || "
-        "steps.load_flat_files.outcome == 'failure') }}"
-    )
+    assert by_name["Refresh external-rating consumers"]["if"] == CONSUMER_REFRESH_IF
     assert by_name["Open or update failure issue"]["if"] == (
         "${{ failure() && inputs.receipt_canary_action == 'none' }}"
     )
@@ -231,11 +244,7 @@ def run_steps(tmp_path, sources, seasons, failed_script="", activation="", sdv_a
     ]
     assert selected[0]["id"] == "load_flat_files"
     assert selected[0]["if"] == "${{ inputs.receipt_canary_action == 'none' }}"
-    assert selected[1]["if"] == (
-        "${{ inputs.receipt_canary_action == 'none' && !cancelled() && "
-        "(steps.load_flat_files.outcome == 'success' || "
-        "steps.load_flat_files.outcome == 'failure') }}"
-    )
+    assert selected[1]["if"] == CONSUMER_REFRESH_IF
     # Refresh can recover committed rows after a partial import failure, but
     # neither step may mask a failure from the reusable job's caller.
     assert all(not step.get("continue-on-error") for step in selected)

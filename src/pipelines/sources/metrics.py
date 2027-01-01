@@ -209,6 +209,7 @@ def pregame_win_probability_resource(years: list[int]) -> Iterator[dict]:
 def metrics_wp_source(
     game_ids: list[int],
     game_seasons: dict[int, int] | None = None,
+    misses: list[tuple[int, int]] | None = None,
 ) -> DltSource:
     """Source for in-game (per-play) win probability, loaded one game at a time.
 
@@ -231,7 +232,7 @@ def metrics_wp_source(
             may not echo the season back). If a game_id has no entry,
             ``season`` is left as whatever (if anything) the API returned.
     """
-    return [win_probability_resource(game_ids, game_seasons)]
+    return [win_probability_resource(game_ids, game_seasons, misses=misses)]
 
 
 @dlt.resource(
@@ -246,6 +247,8 @@ def metrics_wp_source(
 def win_probability_resource(
     game_ids: list[int],
     game_seasons: dict[int, int] | None = None,
+    *,
+    misses: list[tuple[int, int]] | None = None,
 ) -> Iterator[dict]:
     """Load in-game win probability by play, one API call per game_id.
 
@@ -260,6 +263,8 @@ def win_probability_resource(
     Args:
         game_ids: CFBD game ids to fetch win probability for.
         game_seasons: Optional {game_id: season} map for stamping season.
+        misses: When given, filled with (game_id, status) for every game that
+            produced no rows: 400, 404, or an empty 200.
     """
     game_seasons = game_seasons or {}
     client = get_client()
@@ -275,8 +280,13 @@ def win_probability_resource(
                         f"No win probability data for game {game_id} "
                         f"({e.response.status_code} response), skipping"
                     )
+                    if misses is not None:
+                        misses.append((game_id, e.response.status_code))
                     continue
                 raise
+
+            if not data and misses is not None:
+                misses.append((game_id, 200))
 
             season = game_seasons.get(game_id)
             for play in data:

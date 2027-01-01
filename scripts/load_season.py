@@ -82,13 +82,14 @@ ESTIMATED_CALLS = {
     "game_stats": 200,
     "plays": 400,
     # NOT 20. Most of the stats source's resources are one call per year, but
-    # play_stats issues one /plays/stats request PER GAME (~1,640 games),
-    # player_success_game walks ~20 weeks (regular 1-16 + postseason 1-4),
-    # and game_advanced makes 2 calls (regular+postseason) -- the source
-    # tracks the season's schedule rather than its resource count. The old
-    # estimate understated a daily run by ~80x and hid this source behind
-    # "plays" in every budget projection.
-    "stats": 1_675,
+    # a full run's play_stats issues one /plays/stats request PER GAME
+    # (~3,830 completed games, all divisions), player_success_game walks ~20
+    # weeks (regular 1-16 + postseason 1-4), and game_advanced makes 2 calls
+    # (regular+postseason) -- the source tracks the season's schedule rather
+    # than its resource count. The old estimate understated a daily run by
+    # ~80x and hid this source behind "plays" in every budget projection.
+    # The unattended daily run is cheaper: see UNATTENDED_STATS_ESTIMATED_CALLS.
+    "stats": 3_865,
     # /passing charting (passing.py): 3 week-iterated resources
     # (passing_plays, passing_player_games, passing_team_games) x ~20 calls
     # each (regular weeks 1-16 + postseason weeks 1-4) = 60. Zero calls for
@@ -137,6 +138,11 @@ ESTIMATED_CALLS = {
     # it meant "FBS only".
     "rosters": 350,
 }
+
+# `stats` on the unattended path, where play_stats requests only recent games,
+# games still lacking rows, and the day's correction-sweep slice
+# (src/pipelines/utils/game_fanout.py).
+UNATTENDED_STATS_ESTIMATED_CALLS = 420
 
 
 # Sources whose data for a FINISHED season cannot change, so re-fetching them
@@ -874,7 +880,11 @@ def load_season(
         named = resource_filters.get(src)
         if src == "games" and season_final:
             return 1
-        return len(named) if named else ESTIMATED_CALLS.get(src, 50)
+        if named:
+            return len(named)
+        if src == "stats" and allow_skip_final:
+            return UNATTENDED_STATS_ESTIMATED_CALLS
+        return ESTIMATED_CALLS.get(src, 50)
 
     total_est = sum(estimate(s) for s in active_sources)
 
@@ -944,7 +954,13 @@ def load_season(
         "playoffs": lambda: run_playoffs_pipeline(years=[season]),
         "game_stats": game_stats_runner,
         "plays": lambda: run_plays_pipeline(years=[season]),
-        "stats": lambda: run_stats_pipeline(years=[season], only=resource_filters.get("stats")),
+        # The unattended daily path (allow_skip_final) also skips games already
+        # loaded or recently empty; explicit runs stay full re-fetches.
+        "stats": lambda: run_stats_pipeline(
+            years=[season],
+            only=resource_filters.get("stats"),
+            skip_loaded_games=allow_skip_final,
+        ),
         "passing": lambda: run_passing_pipeline(years=[season]),
         "passing_season": lambda: run_passing_season_pipeline(years=[season]),
         "rushing": lambda: run_rushing_pipeline(years=[season]),
@@ -954,7 +970,9 @@ def load_season(
         "betting": lambda: run_betting_pipeline(years=[season]),
         "draft": lambda: run_draft_pipeline(years=[season]),
         "metrics": lambda: run_metrics_pipeline(years=[season]),
-        "metrics_wp": lambda: run_metrics_wp_pipeline(seasons=[season]),
+        "metrics_wp": lambda: run_metrics_wp_pipeline(
+            seasons=[season], honor_misses=allow_skip_final
+        ),
         "wepa": lambda: run_wepa_pipeline(years=[season]),
         # Season-independent by design -- the completed-season gate inside
         # run_player_overview_pipeline decides which seasons are eligible,
@@ -1167,9 +1185,9 @@ def main() -> None:
     parser.add_argument(
         "--no-skip-final",
         action="store_true",
-        help="Load immutable sources even for a finished season. Only relevant "
-        "on the unattended path (no --season, no --sources), where they are "
-        "skipped by default because their data cannot change.",
+        help="Turn off both unattended-path skips (no --season, no --sources): "
+        "immutable sources of a finished season, and per-game requests for games "
+        "already loaded or recently empty (stats play_stats, metrics_wp).",
     )
     parser.add_argument(
         "--weekly",
@@ -1206,14 +1224,17 @@ def main() -> None:
 
     # The daily workflow runs with neither --season nor --sources. Anything
     # more specific is a deliberate operator request -- most often a backfill,
-    # which targets a finished season by definition -- so the skip is off.
+    # which targets a finished season by definition -- so the skips are off.
     allow_skip_final = args.season is None and not args.sources and not args.no_skip_final
 
+    from src.pipelines.utils.provider_quota import log_provider_quota
     from src.pipelines.utils.quota_admission import quota_operation
 
     with quota_operation(
         "load_season", {"season": season, "sources": sources}, enabled=not args.dry_run
     ) as operation:
+        if not args.dry_run:
+            log_provider_quota()
         summary = load_season(
             season=season,
             sources=sources,

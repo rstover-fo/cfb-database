@@ -144,6 +144,9 @@ def stats_source(
     years: list[int] | None = None,
     mode: str = "incremental",
     only: list[str] | None = None,
+    play_stats_game_ids: list[int] | None = None,
+    play_stats_misses: list[int] | None = None,
+    play_stats_empties: list[int] | None = None,
 ) -> DltSource:
     """Source for team and player statistics.
 
@@ -158,6 +161,11 @@ def stats_source(
             here is a single call per year. Anything that runs daily should
             name the resources it needs instead of paying for the whole
             source.
+        play_stats_game_ids: Games play_stats requests, replacing its own
+            schedule walk. An empty list requests none; None walks the years.
+        play_stats_misses: Filled with ids that answered 400 (id mode only).
+        play_stats_empties: Filled with ids that answered an empty 200 (id
+            mode only).
 
     Note: `advanced_game_stats_resource` (the old `/game/box/advanced`
     resource) is intentionally NOT in this source's return list -- CFBD
@@ -177,7 +185,12 @@ def stats_source(
         advanced_team_stats_resource(years),
         player_usage_resource(years),
         player_returning_resource(years),
-        play_stats_resource(years),
+        play_stats_resource(
+            years,
+            game_ids=play_stats_game_ids,
+            misses=play_stats_misses,
+            empties=play_stats_empties,
+        ),
         game_havoc_resource(years),
         player_success_season_resource(years),
         player_success_game_resource(years),
@@ -674,6 +687,7 @@ def play_stats_resource(
     game_ids: list[int] | None = None,
     *,
     misses: list[int] | None = None,
+    empties: list[int] | None = None,
 ) -> Iterator[dict]:
     """Load play-level statistics (player associations for each play).
 
@@ -694,6 +708,10 @@ def play_stats_resource(
             lower-division games (mirrors the benign empty-week handling in
             the year-mode branch below), so it is not appended. Ignored in
             years mode.
+        empties: game_ids mode only. When given, a game id answering an empty
+            200 is appended here, kept apart from `misses` so the daily loader
+            can record both without changing what `misses` means to the
+            backfill. Ignored in years mode.
     """
     if game_ids is None and years is None:
         raise ValueError("Must provide either years or game_ids")
@@ -713,6 +731,8 @@ def play_stats_resource(
                     if data:
                         total += len(data)
                         yield from data
+                    elif empties is not None:
+                        empties.append(game_id)
                     if (i + 1) % 100 == 0:
                         logger.info(f"  Processed {i + 1}/{len(game_ids)} games, {total} records")
                 except httpx.HTTPStatusError as e:

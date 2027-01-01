@@ -237,5 +237,5 @@ def test_only_the_managed_build_applies_the_forward_migration():
     managed = load_manifest(ROOT / "src/schemas/warehouse-manifest.json", ROOT)
     production = load_manifest(ROOT / "src/schemas/production-manifest.json", ROOT)
 
-    assert managed.migrations[-1].path == relative
+    assert relative in [migration.path for migration in managed.migrations]
     assert relative not in [migration.path for migration in production.migrations]

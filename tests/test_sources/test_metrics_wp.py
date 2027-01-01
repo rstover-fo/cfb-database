@@ -8,6 +8,7 @@ source is game-id-driven instead of year-driven like every other metrics.py
 resource.
 """
 
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -186,18 +187,22 @@ class TestWinProbabilityResource:
 # ---------------------------------------------------------------------------
 
 
-def _mock_conn(candidate_rows, existing_rows=None, existing_raises=None):
+def _game_rows(pairs):
+    """(game_id, season) pairs as _METRICS_WP_GAMES_QUERY rows: unknown kickoff, FBS."""
+    return [(game_id, season, None, True) for game_id, season in pairs]
+
+
+def _mock_conn(candidate_rows, existing_rows=None, existing_raises=None, ledger_rows=()):
     """Build a MagicMock psycopg2 connection matching run_metrics_wp_pipeline's
     `with conn.cursor() as cur: cur.execute(...); cur.fetchall()` usage, with
-    the games query returning `candidate_rows` and the existing-ids query
-    either returning `existing_rows` or raising `existing_raises`."""
+    the games query returning `candidate_rows`, the existing-ids query either
+    returning `existing_rows` or raising `existing_raises`, and the miss-ledger
+    query returning `ledger_rows` (or raising it, if an exception)."""
     conn = MagicMock()
     cur = conn.cursor.return_value.__enter__.return_value
-    if existing_raises is not None:
-        cur.fetchall.side_effect = [candidate_rows, existing_raises]
-    else:
-        cur.fetchall.side_effect = [candidate_rows, existing_rows or []]
-        cur.execute.side_effect = None
+    existing = existing_raises if existing_raises is not None else existing_rows or []
+    ledger = ledger_rows if isinstance(ledger_rows, BaseException) else list(ledger_rows)
+    cur.fetchall.side_effect = [_game_rows(candidate_rows), existing, ledger]
     return conn
 
 
@@ -372,8 +377,9 @@ class TestRunMetricsWpPipelineAnalyze:
         from src.pipelines.run import run_metrics_wp_pipeline
 
         conn.cursor.return_value.__enter__.return_value.fetchall.side_effect = [
-            [(i, 2024) for i in range(1, n_games + 1)],
+            _game_rows((i, 2024) for i in range(1, n_games + 1)),
             [(i,) for i in existing],
+            [],
         ]
         rate_limiter = MagicMock()
         rate_limiter.check_budget.return_value = budget
@@ -485,3 +491,99 @@ class TestRunMetricsWpPipelineAnalyze:
         assert result["rows_written"] == 450
         assert result["batches"] == 2
         assert "ANALYZE metrics.win_probability failed" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# meta.fanout_misses: recording and holding back empty games
+# ---------------------------------------------------------------------------
+
+
+class TestWinProbabilityMisses:
+    def test_records_400_404_and_empty_200(self):
+        from src.pipelines.sources.metrics import win_probability_resource
+
+        with (
+            patch("src.pipelines.sources.metrics.get_client", return_value=MagicMock()),
+            patch("src.pipelines.sources.metrics.make_request") as make_request,
+        ):
+            make_request.side_effect = [
+                _http_error(400),
+                _http_error(404),
+                [],
+                [{"playId": "1"}],
+            ]
+            misses: list[tuple[int, int]] = []
+            rows = list(win_probability_resource([1, 2, 3, 4], misses=misses))
+
+        assert misses == [(1, 400), (2, 404), (3, 200)]
+        assert [row["game_id"] for row in rows] == [4]
+
+
+class TestRunMetricsWpPipelineLedger:
+    def _run(self, conn, pipeline, **kwargs):
+        from src.pipelines.run import run_metrics_wp_pipeline
+
+        def source(game_ids, game_seasons, misses):
+            misses.extend((game_id, 200) for game_id in game_ids)
+            return MagicMock()
+
+        limiter = MagicMock()
+        limiter.check_budget.return_value = True
+
+        with (
+            patch("src.pipelines.run._metrics_wp_db_url", return_value="postgres://fake"),
+            patch("psycopg2.connect", return_value=conn),
+            patch("src.pipelines.run.get_rate_limiter", return_value=limiter),
+            patch("src.pipelines.run.dlt.pipeline", return_value=pipeline),
+            patch("src.pipelines.run.metrics_wp_source", side_effect=source),
+            patch("src.pipelines.run._record_fanout_misses") as record,
+        ):
+            self.record = record
+            return run_metrics_wp_pipeline(seasons=[2024], batch_size=1, **kwargs)
+
+    def _held_conn(self):
+        """Game 1 was tried a moment ago; game 2 never."""
+        return _mock_conn([(1, 2024), (2, 2024)], ledger_rows=[("1", datetime.now(UTC))])
+
+    def test_unattended_run_holds_a_recent_miss(self):
+        result = self._run(self._held_conn(), _mock_pipeline(), honor_misses=True)
+
+        assert result["missing"] == 2
+        assert result["held_by_ledger"] == 1
+        assert result["loaded_this_run"] == 1
+        self.record.assert_called_once_with("win_probability", [("2", 200)])
+
+    def test_explicit_run_requests_it_after_untried_games(self):
+        result = self._run(self._held_conn(), _mock_pipeline())
+
+        assert result["held_by_ledger"] == 0
+        assert [call.args[1] for call in self.record.call_args_list] == [
+            [("2", 200)],
+            [("1", 200)],
+        ]
+
+    def test_all_held_reports_the_backlog_without_loading(self):
+        conn = _mock_conn([(1, 2024)], ledger_rows=[("1", datetime.now(UTC))])
+        pipeline = _mock_pipeline()
+
+        result = self._run(conn, pipeline, honor_misses=True)
+
+        assert (result["missing"], result["held_by_ledger"], result["batches"]) == (1, 1, 0)
+        pipeline.run.assert_not_called()
+
+    def test_failed_batch_records_only_earlier_batches(self):
+        conn = _mock_conn([(1, 2024), (2, 2024)])
+
+        with pytest.raises(RuntimeError):
+            self._run(conn, _mock_pipeline(0, RuntimeError("batch 2 failed")))
+
+        self.record.assert_called_once_with("win_probability", [("2", 200)])
+
+    def test_missing_ledger_table_holds_nothing(self):
+        import psycopg2.errors
+
+        conn = _mock_conn([(1, 2024)], ledger_rows=psycopg2.errors.UndefinedTable())
+
+        result = self._run(conn, _mock_pipeline(), honor_misses=True)
+
+        assert result["loaded_this_run"] == 1

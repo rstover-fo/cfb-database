@@ -444,6 +444,7 @@ class CFBDClient:
         retries: int = MAX_RETRIES,
         *,
         expected_empty: bool = False,
+        transient_retries: int | None = None,
     ) -> list[dict]:
         """Make a GET request to the API.
 
@@ -474,6 +475,9 @@ class CFBDClient:
             expected_empty: Caller confirms an empty JSON list is expected no-data.
                 Durable admission records that terminal classification before
                 returning the response. Other payloads remain transport successes.
+            transient_retries: Lowers the transient-fault budget for a call
+                that must not delay its caller. None keeps
+                TRANSIENT_MAX_RETRIES.
 
         Returns:
             JSON response as a list of dicts
@@ -514,6 +518,9 @@ class CFBDClient:
         # other's attempts. The loop can only be left by `return` or `raise`,
         # so the empty-result bug this method was rewritten to remove cannot
         # be reintroduced by a stray `continue`.
+        transient_limit = self.TRANSIENT_MAX_RETRIES
+        if transient_retries is not None:
+            transient_limit = min(transient_retries, transient_limit)
         attempt = 0  # 429 responses retried so far
         transient_failures = 0  # 5xx / network failures retried so far
         # Daily runs #117/#118: two read timeouts, then Retry-After: 1. The
@@ -583,15 +590,12 @@ class CFBDClient:
                     attempt += 1
                     time.sleep(delay)
                     continue
-                elif (
-                    e.response.status_code >= 500
-                    and transient_failures < self.TRANSIENT_MAX_RETRIES
-                ):
+                elif e.response.status_code >= 500 and transient_failures < transient_limit:
                     delay = self.TRANSIENT_BACKOFF_SECONDS[transient_failures]
                     transient_failures += 1
                     logger.warning(
                         f"Server error {e.response.status_code}. "
-                        f"Retry {transient_failures}/{self.TRANSIENT_MAX_RETRIES} in {delay:.0f}s"
+                        f"Retry {transient_failures}/{transient_limit} in {delay:.0f}s"
                     )
                     time.sleep(delay)
                     continue
@@ -608,12 +612,12 @@ class CFBDClient:
             except httpx.RequestError as e:
                 if isinstance(e, httpx.ReadTimeout):
                     saw_read_timeout = True
-                if transient_failures < self.TRANSIENT_MAX_RETRIES:
+                if transient_failures < transient_limit:
                     delay = self.TRANSIENT_BACKOFF_SECONDS[transient_failures]
                     transient_failures += 1
                     logger.warning(
                         f"Request failed: {e}. "
-                        f"Retry {transient_failures}/{self.TRANSIENT_MAX_RETRIES} in {delay:.0f}s"
+                        f"Retry {transient_failures}/{transient_limit} in {delay:.0f}s"
                     )
                     time.sleep(delay)
                     continue

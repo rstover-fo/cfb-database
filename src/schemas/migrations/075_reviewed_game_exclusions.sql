@@ -4,8 +4,11 @@
 --
 -- The house Elo publisher refuses a call unless the caller's exclusion list
 -- equals the list written into SQL, so the two functions that carry it are
--- replaced here. publish_house_elo is the 071 definition and get_house_elo_state
--- the 068 definition; only the ID lists and replacement pairs differ.
+-- replaced here. get_house_elo_state is the 068 definition with new ID lists.
+-- publish_house_elo is the 071 definition with new ID lists and replacement
+-- pairs, and one behavior change: the current-list check now follows the receipt
+-- lookup, so an exact replay of a publication recorded under the earlier list
+-- still returns its receipt. New publications must carry the current list.
 -- CREATE OR REPLACE keeps each function's owner and grants, and re-applying is
 -- safe. Requires 068 and 071.
 --
@@ -70,8 +73,7 @@ BEGIN
         OR p_rows IS NULL OR pg_catalog.jsonb_typeof(p_rows) <> 'array'
         OR p_snapshot IS NULL OR pg_catalog.jsonb_typeof(p_snapshot) <> 'array'
         OR p_start_season IS DISTINCT FROM 1869 OR p_end_season IS NULL
-        OR p_end_season < p_start_season
-        OR p_excluded_game_ids IS DISTINCT FROM reviewed_exclusions THEN
+        OR p_end_season < p_start_season OR p_excluded_game_ids IS NULL THEN
         RAISE EXCEPTION 'house Elo publication context is invalid' USING ERRCODE = '22023';
     END IF;
 
@@ -132,6 +134,12 @@ BEGIN
             (source_receipt.row_delta->>'published_rows')::bigint,
             (mart_receipt.row_delta->>'published_rows')::bigint;
         RETURN;
+    END IF;
+    -- Anything past the replay lookup publishes, so it must carry the current
+    -- list. A replay may carry the earlier list it was recorded with: the
+    -- request digest it matched above covers the list.
+    IF p_excluded_game_ids IS DISTINCT FROM reviewed_exclusions THEN
+        RAISE EXCEPTION 'house Elo publication context is invalid' USING ERRCODE = '22023';
     END IF;
     IF run_row.outcome <> 'running' THEN
         RAISE EXCEPTION 'operation run is already terminal' USING ERRCODE = '22023';

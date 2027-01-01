@@ -535,8 +535,11 @@ has not published it yet".
 `core.games` via `get_projection_seasons()` -- the most recent season with completed games
 plus every later season with a published schedule -- **not** from `get_current_season()`,
 which is a calendar rule returning `year - 1` until August and is correct only for ingest
-year windows. `verify_load.py` asserts fitted_v1 covers >=90% of pending games so a missing
-feature substrate cannot fail silently. Requires repo secrets `CFBD_API_KEY` and `SUPABASE_DB_URL` (session
+year windows. `verify_load.py` asserts fitted_v1 has a pre-kickoff published forecast for >=90%
+of each season's pending games that have not kicked off (or have no kickoff time), so a missing
+feature substrate cannot fail silently. Pending games that already kicked off without one are
+listed in a `fitted_missed_forecast` WARN instead, because no later run can forecast them before
+kickoff. Requires repo secrets `CFBD_API_KEY` and `SUPABASE_DB_URL` (session
 pooler). `.github/workflows/flat-files.yml` runs daily at 11:00 UTC to load flat-file
 sources (massey ratings, nflverse draft/combine, SBR lines, availability reports) using a
 hash-skip ledger in `meta.flat_file_loads` to avoid re-processing unchanged files. Requires

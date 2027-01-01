@@ -4,7 +4,7 @@ College football recruiting data.
 """
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import dlt
 from dlt.sources import DltSource
@@ -20,12 +20,15 @@ logger = logging.getLogger(__name__)
 def recruiting_source(
     years: list[int] | None = None,
     mode: str = "incremental",
+    on_portal_response: Callable[[int, list[dict]], None] | None = None,
 ) -> DltSource:
     """Source for recruiting data.
 
     Args:
         years: Specific years to load. If None, uses mode to determine years.
         mode: "incremental" loads current season, "backfill" loads all historical.
+        on_portal_response: Called with (year, rows) for each transfer portal
+            response, before its rows are yielded.
     """
     if years is None:
         if mode == "incremental":
@@ -36,7 +39,7 @@ def recruiting_source(
     return [
         recruits_resource(years),
         team_recruiting_resource(years),
-        transfer_portal_resource(years),
+        transfer_portal_resource(years, on_portal_response),
         team_talent_resource(years),
         recruiting_groups_resource(years),
     ]
@@ -97,11 +100,16 @@ def team_recruiting_resource(years: list[int]) -> Iterator[dict]:
     write_disposition="merge",
     primary_key=["first_name", "last_name", "origin", "season"],
 )
-def transfer_portal_resource(years: list[int]) -> Iterator[dict]:
+def transfer_portal_resource(
+    years: list[int],
+    on_response: Callable[[int, list[dict]], None] | None = None,
+) -> Iterator[dict]:
     """Load transfer portal entries.
 
     Args:
         years: List of years to load transfers for
+        on_response: Called with (year, rows) for each response, before its
+            rows are yielded.
     """
     client = get_client()
     try:
@@ -109,6 +117,9 @@ def transfer_portal_resource(years: list[int]) -> Iterator[dict]:
             logger.info(f"Loading transfer portal for {year}...")
 
             data = make_request(client, "/player/portal", params={"year": year})
+
+            if on_response is not None:
+                on_response(year, data)
 
             yield from data
 

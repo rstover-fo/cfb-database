@@ -36,6 +36,9 @@ Checks:
     11. the season can still become final: from a month before its close date
        (January 1 for a February 1 close) WARNs on games that would block it;
        FAILs if it is still not final a week after the close date (February 8)
+    12. transfer portal history has a check for the current UTC year from the
+       last 3 days (FAILs if the newest is older; WARNs if there is none, if
+       migration 087 isn't applied, or if removals have been paused that long)
 
 Pre-season semantics: with no completed games, checks 3-4 pass vacuously and
 check 2 is the meaningful one (schedules publish in July, so core.games must
@@ -388,6 +391,62 @@ def check_availability_archive(cur, season: int, report: Report) -> None:
         "availability_archive",
         f"latest load {days_old} day(s) old (source=availability)",
     )
+
+
+PORTAL_CHECK_MAX_AGE = timedelta(days=3)
+
+
+def check_portal_history(cur, report: Report, now: datetime | None = None) -> None:
+    """The transfer portal recorder must still be running.
+
+    A day it misses cannot be recovered. The season is the current UTC year, the
+    newest season the daily load fetches all year round, whatever --season says.
+    Query errors WARN so this check cannot crash the daily run.
+    """
+    from src.pipelines.season_lifecycle import _as_utc
+
+    now = _as_utc(now)  # None means the current time; naive means UTC
+    season = now.year
+
+    use_savepoint = not getattr(getattr(cur, "connection", None), "autocommit", False)
+    if use_savepoint:
+        _safe_execute(cur, "SAVEPOINT portal_history")
+    try:
+        cur.execute("SELECT to_regclass('recruiting.transfer_portal_checks')")
+        installed = cur.fetchone()[0] is not None
+        if installed:
+            cur.execute(
+                """
+                SELECT max(fetched_at),
+                       max(fetched_at) FILTER (WHERE absence_rule <> 'not_counted')
+                FROM recruiting.transfer_portal_checks
+                WHERE season = %s
+                """,
+                (season,),
+            )
+            latest, latest_counted = cur.fetchone()
+    except Exception as exc:  # noqa: BLE001 - this check must never crash the run
+        if use_savepoint:
+            _safe_execute(cur, "ROLLBACK TO SAVEPOINT portal_history")
+        report.record(WARN, "portal_history", f"check could not run: {exc}")
+        return
+    if use_savepoint:
+        _safe_execute(cur, "RELEASE SAVEPOINT portal_history")
+
+    if not installed:
+        report.record(WARN, "portal_history", "table absent (migration 087 not applied)")
+    elif latest is None:
+        report.record(WARN, "portal_history", f"season={season}: no check recorded")
+    elif now - latest > PORTAL_CHECK_MAX_AGE:
+        report.record(FAIL, "portal_history", f"season={season}: latest check {latest} is stale")
+    elif latest_counted is None or now - latest_counted > PORTAL_CHECK_MAX_AGE:
+        report.record(
+            WARN,
+            "portal_history",
+            f"season={season}: removals paused, latest counted check {latest_counted}",
+        )
+    else:
+        report.record(PASS, "portal_history", f"season={season}: latest check {latest}")
 
 
 def check_fitted_coverage(cur, report: Report) -> None:
@@ -1000,6 +1059,7 @@ def verify(season: int, strict: bool) -> int:
             check_variant_twins(cur, report)
             check_massey_composite(cur, season, report)
             check_availability_archive(cur, season, report)
+            check_portal_history(cur, report)
     finally:
         conn.close()
 

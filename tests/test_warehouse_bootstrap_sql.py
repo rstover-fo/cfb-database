@@ -153,6 +153,10 @@ def _assert_catalog_shape(conn):
     expected_counts[("marts", "v")] = expected_counts.get(("marts", "v"), 0) + 1
     # 085 adds api.cfp_bracket and api.cfp_participants.
     expected_counts[("api", "v")] += 2
+    # 087 adds the two append-only portal history tables.
+    expected_counts[("recruiting", "r")] += 2
+    expected_counts[("recruiting", "i")] += 6
+    expected_counts[("recruiting", "S")] = expected_counts.get(("recruiting", "S"), 0) + 2
     assert query(
         conn,
         """
@@ -341,6 +345,8 @@ def _assert_fixture_and_access(conn):
     for role in CALLER_ROLES:
         _assert_denied(conn, role, "SELECT * FROM warehouse_control.schema_migrations")
         _assert_denied(conn, role, "SELECT * FROM scouting.players")
+        _assert_denied(conn, role, "SELECT * FROM recruiting.transfer_portal_checks")
+        _assert_denied(conn, role, "SELECT * FROM recruiting.transfer_portal_changes")
     for role in (*CALLER_ROLES, "warehouse_ingest"):
         for table in ("operation_runs", "api_quota_periods", "api_request_attempts"):
             _assert_denied(conn, role, f"SELECT * FROM meta.{table}")

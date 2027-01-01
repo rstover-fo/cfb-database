@@ -30,6 +30,7 @@ from .sources.rushing import rushing_source
 from .sources.stats import stats_source
 from .sources.wepa import wepa_source
 from .utils.game_fanout import FanoutGame, FanoutPlan, plan_game_fanout
+from .utils.portal_history import PortalResponseCollector, record_portal_responses
 from .utils.rate_limiter import get_rate_limiter
 from .utils.request_outcomes import request_failure_summary
 
@@ -541,10 +542,22 @@ def run_recruiting_pipeline(years: list[int] | None = None, mode: str = "increme
         dataset_name="recruiting",
     )
 
-    source = recruiting_source(years=years, mode=mode)
-    info = pipeline.run(source)
+    portal = PortalResponseCollector()
+    source = recruiting_source(years=years, mode=mode, on_portal_response=portal)
+    try:
+        info = pipeline.run(source)
+    except Exception:
+        # A portal response that arrived is still evidence, and it cannot be
+        # fetched again later. The load error stays the one reported.
+        try:
+            record_portal_responses(portal.responses)
+        except Exception:
+            logger.exception("Transfer portal history was not recorded")
+        raise
 
     print(f"\nLoad info: {info}")
+
+    record_portal_responses(portal.responses)
 
     return info
 

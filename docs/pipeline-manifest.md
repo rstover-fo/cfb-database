@@ -127,6 +127,11 @@ Only 3 actual variant columns in user data tables. dlt internal tables also have
 | 33 | `/player/portal` | recruiting.transfer_portal | recruiting.py | transfer_portal_resource | YES | merge | first_name, last_name, origin, season | 2000-2026 | WORKING |
 | 34 | `/recruiting/groups` | recruiting.recruiting_groups | recruiting.py | recruiting_groups_resource | YES | merge | year, team, position_group | 2000-2026 | WORKING |
 
+Row 33 also feeds the append-only
+[transfer portal history](warehouse-operations.md#transfer-portal-history) for
+seasons from 2027 on, from the same responses, with no extra calls (migration
+087, prepared, not deployed).
+
 ### Player Data
 
 | # | API Path | Table | Source File | Resource Function | Wired? | Disposition | Primary Key | Year Range | Status |

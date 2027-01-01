@@ -15,6 +15,13 @@ Last updated: 2027-01-01
 
 ## Recent Contract Changes
 
+- **2027-01-01 — Transfer portal history (prepared, not deployed).** Migration
+  `087_transfer_portal_history.sql` adds the private, append-only tables
+  `recruiting.transfer_portal_checks` and `recruiting.transfer_portal_changes`.
+  The change is additive, with no consumer change: no view, RPC or grant is
+  added, and `recruiting.transfer_portal` is unchanged. See
+  [Transfer portal history](warehouse-operations.md#transfer-portal-history).
+
 - **2027-01-01 — `public.run_analyst_query` runs as a dedicated owner role
   (prepared, not deployed).** Migration `086_analyst_query_definer.sql` makes the
   RPC `SECURITY DEFINER`, owned by the new NOLOGIN role `analyst_query_owner`,
@@ -1359,6 +1366,17 @@ registered artifact name or explicitly declared by the local-file caller.
 Selecting several sources creates independent source/season publications and
 separate outcomes. See the [batch contract](plans/2026-09-09-step7-sdv-source-batch.md).
 
+### Transfer portal history (prepared, not deployed)
+
+Migration `087_transfer_portal_history.sql` adds two private, append-only tables.
+`recruiting.transfer_portal_checks` has one row per recorded `/player/portal`
+response for a season. `recruiting.transfer_portal_changes` has one row per
+change to an entry, with change types `baseline`, `entered`, `changed`,
+`removed` and `returned`. `removed` means CFBD stopped listing the entry; it is
+not proof of a withdrawal. `anon`, `authenticated`, `service_role` and
+`analyst_ro` have no access. See
+[Transfer portal history](warehouse-operations.md#transfer-portal-history).
+
 ### Raw Data Tables
 
 | Schema | Tables |
@@ -1366,7 +1384,7 @@ separate outcomes. See the [batch contract](plans/2026-09-09-step7-sdv-source-ba
 | `core` | `games`, `drives`, `plays` (partitioned: `plays_y2004`..`plays_y2026`), `roster`, `roster__recruit_ids`, `records`, `rankings`, `game_media`, `game_weather`, `game_player_stats` (+ nested `__teams`, `__categories`, `__types`, `__athletes`), `game_team_stats` (+ nested `__teams`, `__stats`), `games__home_line_scores`, `games__away_line_scores` |
 | `stats` | `team_season_stats`, `player_season_stats`, `advanced_team_stats`, `advanced_game_stats`, `game_havoc`, `play_stats`, `player_usage`, `player_returning`, `passing_plays`, `passing_player_games`, `passing_team_games`, `passing_player_season`, `passing_team_season`, `rushing_plays`, `rushing_player_games`, `rushing_team_games`, `rushing_player_season`, `rushing_team_season` |
 | `ratings` | `sp_ratings`, `sp_conference_ratings`, `elo_ratings`, `fpi_ratings`, `srs_ratings`, `core_ratings` |
-| `recruiting` | `recruits`, `team_recruiting`, `team_talent`, `transfer_portal`, `recruiting_groups` |
+| `recruiting` | `recruits`, `team_recruiting`, `team_talent`, `transfer_portal`, `recruiting_groups`, `transfer_portal_checks`, `transfer_portal_changes` (last two private and append-only, prepared, not deployed) |
 | `betting` | `lines`, `team_ats`, `line_snapshots` (append-only line movement snapshots, no PK, `captured_at` stamped per run) |
 | `draft` | `draft_picks` |
 | `metrics` | `ppa_teams`, `ppa_games`, `ppa_players_season`, `ppa_players_games`, `pregame_win_probability`, `fg_expected_points`, `wepa_team_season`, `wepa_players_passing`, `wepa_players_rushing`, `wepa_players_kicking` |

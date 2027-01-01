@@ -281,8 +281,15 @@ import argparse
 import logging
 import math
 import sys
+from pathlib import Path
 
-from scripts.research_registry import (
+# Run as a file, Python puts only scripts/ on the path; without an editable install the
+# repository root is missing.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.research_registry import (  # noqa: E402
     NotAuthorized,
     registered_candidates,
     require_test,

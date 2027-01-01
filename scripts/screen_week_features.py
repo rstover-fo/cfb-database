@@ -42,26 +42,33 @@ import math
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path
 from statistics import pstdev
 from typing import Any
 
-from scripts.build_features import (
+# Run as a file, Python puts only scripts/ on the path; without an editable install the
+# repository root is missing.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.build_features import (  # noqa: E402
     POSTSEASON_WEEK_OFFSET,
     compute_week_index,
     leak_free_week_index,
 )
-from scripts.research_registry import (
+from scripts.research_registry import (  # noqa: E402
     NotAuthorized,
     registered_candidates,
     require_test,
     result_line,
 )
-from scripts.score_fitted import (
+from scripts.score_fitted import (  # noqa: E402
     fetch_available_train_through,
     load_fit,
     score_game,
 )
-from scripts.screen_preseason_features import (
+from scripts.screen_preseason_features import (  # noqa: E402
     FDR_ALPHA,
     MIN_PARTIAL_R,
     benjamini_hochberg,
@@ -71,7 +78,7 @@ from scripts.screen_preseason_features import (
     screen_verdict,
     second_order_partial_correlation,
 )
-from scripts.train_model import DIFF_FEATURE_COLUMNS, TEAM_WEEK_SOURCE_COLUMNS
+from scripts.train_model import DIFF_FEATURE_COLUMNS, TEAM_WEEK_SOURCE_COLUMNS  # noqa: E402
 
 DEFAULT_START_SEASON = 2015
 DEFAULT_END_SEASON = 2025

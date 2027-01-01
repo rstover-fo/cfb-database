@@ -1047,7 +1047,12 @@ def describe(state: State, record: Mapping) -> str:
     elif kind == "registration":
         result = state.results.get((record["id"], "development"))
         status = result["verdict"] if result else "OPEN"
-        names = ", ".join(registered_candidates(record))
+        # A walk-forward unit is the whole model, so its candidates get no verdict of their own.
+        units = result["units"] if result else {}
+        names = ", ".join(
+            f"{name}={units[name]}" if name in units else name
+            for name in registered_candidates(record)
+        )
         detail = f"{status}  {body['runner']}  {names}  {body['title']}"
         if body["reopens"]:
             detail += f"  [REOPENS {', '.join(body['reopens'])}: {body['reopen_basis']}]"
@@ -1060,6 +1065,31 @@ def describe(state: State, record: Mapping) -> str:
     else:
         detail = f"about {body['about']}: {body['text']}"
     return f"{record['id']}  {kind}  {detail}"
+
+
+def results_of(records: Iterable[Mapping], hypothesis: str) -> list[Mapping]:
+    return [r for r in records if r["type"] == "result" and r["body"]["registration"] == hypothesis]
+
+
+def concept_records(records: Iterable[Mapping], concept: str) -> list[Mapping]:
+    """Records tagged with a concept, plus what was later recorded about them.
+
+    Results and notes carry no concepts of their own: a result belongs to its
+    registration, and a note to the registration or result it is about.
+    """
+    tests: set[str] = set()  # the matching registrations, their results and notes on either
+    matched = []
+    for record in records:
+        body, kind = record["body"], record["type"]
+        tagged = concept in body.get("concepts", ())
+        follows_test = (kind == "result" and body["registration"] in tests) or (
+            kind == "note" and body["about"] in tests
+        )
+        if follows_test or (tagged and kind == "registration"):
+            tests.add(record["id"])
+        if tagged or follows_test:
+            matched.append(record)
+    return matched
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1081,7 +1111,7 @@ def build_parser() -> argparse.ArgumentParser:
     command = commands.add_parser("list", help="one line per record")
     command.add_argument("--type", choices=sorted(ID_PREFIX))
     command.add_argument("--concept", choices=sorted(CONCEPTS))
-    command = commands.add_parser("show", help="print one record")
+    command = commands.add_parser("show", help="print one record, and a hypothesis's results")
     command.add_argument("id")
     command = commands.add_parser("authorize", help="may this test run? (used by the workflow)")
     command.add_argument("--hypothesis", required=True)
@@ -1120,12 +1150,14 @@ def run(args: argparse.Namespace) -> None:
         state = validate(records)
         if args.command == "show":
             _require(args.id in state.records, f"no record {args.id}")
-            print(json.dumps(state.records[args.id], indent=2, ensure_ascii=False))
+            # Only a registration has results. Each record is its own JSON document.
+            for record in [state.records[args.id], *results_of(records, args.id)]:
+                print(json.dumps(record, indent=2, ensure_ascii=False))
             return
+        if args.concept is not None:
+            records = concept_records(records, args.concept)
         for record in records:
-            wanted = args.type is None or record["type"] == args.type
-            tagged = args.concept is None or args.concept in record["body"].get("concepts", [])
-            if wanted and tagged:
+            if args.type is None or record["type"] == args.type:
                 print(describe(state, record))
 
 

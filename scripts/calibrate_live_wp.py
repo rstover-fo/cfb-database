@@ -51,10 +51,17 @@ import argparse
 import logging
 import sys
 from collections import defaultdict
+from pathlib import Path
 
-from scripts.compute_predictions import elo_margin
-from scripts.poll_scoreboard import house_live_home_wp, parse_clock
-from scripts.research_registry import (
+# Run as a file, Python puts only scripts/ on the path; without an editable install the
+# repository root is missing.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.compute_predictions import elo_margin  # noqa: E402
+from scripts.poll_scoreboard import house_live_home_wp, parse_clock  # noqa: E402
+from scripts.research_registry import (  # noqa: E402
     LAST_DEVELOPMENT_SEASON,
     NotAuthorized,
     require_development_season,

@@ -767,6 +767,76 @@ def test_a_failed_candidate_is_retired_when_its_sibling_passes(root):
     add(root, registration("brief_rest_diff", related=["H-0001"], how_different=how))
 
 
+# --- list and show ----------------------------------------------------------
+
+
+def command(root: Path, capsys, *arguments: str) -> str:
+    assert registry.main(["--root", str(root), *arguments]) == 0
+    return capsys.readouterr().out
+
+
+def listed(root: Path, capsys, *arguments: str) -> dict[str, str]:
+    """The lines `list` prints, by record id, in the order printed."""
+    lines = command(root, capsys, "list", *arguments).splitlines()
+    return {line.split()[0]: line for line in lines}
+
+
+def documents(output: str) -> list[dict]:
+    """The JSON documents printed one after another."""
+    decoder, found, rest = json.JSONDecoder(), [], output.strip()
+    while rest:
+        document, end = decoder.raw_decode(rest)
+        found.append(document)
+        rest = rest[end:].lstrip()
+    return found
+
+
+def test_a_concept_search_shows_the_verdicts_of_each_candidate(root, capsys):
+    two = [candidate("rest_days_diff"), candidate("short_week_diff")]
+    failing = measurement("short_week_diff", abs_partial_r=0.01)
+    before = list(listed(root, capsys, "--concept", "schedule"))
+    add(root, registration(candidates=two))
+    line = listed(root, capsys, "--concept", "schedule")["H-0001"]
+    assert "OPEN  screen  rest_days_diff, short_week_diff  " in line
+
+    add(
+        root,
+        result(measurements=[measurement(), failing]),
+        note("About the registration itself.", about="H-0001"),
+        note("About the result of that registration.", about="R-0001"),
+        note("A follow-up to the note on the result.", about="N-0002"),
+        note("About an unrelated seed verdict.", about="P-0001"),
+    )
+    lines = listed(root, capsys, "--concept", "schedule")
+    assert list(lines) == [*before, "H-0001", "R-0001", "N-0001", "N-0002", "N-0003"]
+    assert "PASS  screen  rest_days_diff=PASS, short_week_diff=FAIL  " in lines["H-0001"]
+    assert "PASS  H-0001 development" in lines["R-0001"]
+    assert list(listed(root, capsys, "--concept", "schedule", "--type", "result")) == ["R-0001"]
+    assert "R-0001" not in listed(root, capsys, "--concept", "weather")
+
+
+def test_a_concept_search_shows_the_holdout_result(root, capsys):
+    passed_walk_forwards(root, 1)
+    add(root, unlock(), walk_result(evaluation="holdout", margin=0.1))
+    lines = listed(root, capsys, "--concept", "model-architecture")
+    assert "PASS  H-0001 development" in lines["R-0001"]
+    assert "FAIL  H-0001 holdout" in lines["R-0002"]
+    assert "PASS  walk-forward  model_change_0  " in lines["H-0001"]
+
+
+def test_show_prints_a_registration_with_its_results(root, capsys):
+    add(root, registration())
+    (only,) = documents(command(root, capsys, "show", "H-0001"))
+    assert only["id"] == "H-0001"
+
+    add(root, registration("short_week_diff"), result())
+    add(root, result(registration="H-0002", measurements=[measurement("short_week_diff")]))
+    shown = documents(command(root, capsys, "show", "H-0001"))
+    assert [record["id"] for record in shown] == ["H-0001", "R-0001"]
+    (alone,) = documents(command(root, capsys, "show", "R-0001"))
+    assert alone["id"] == "R-0001"
+
+
 # --- Claim tags -------------------------------------------------------------
 
 
@@ -1260,6 +1330,41 @@ def test_preseason_screen_prints_its_result(
     body = append_result_line(tmp_path, capsys.readouterr().out)
     assert body["outcome"] == outcome
     assert len(body["measurements"]) == (2 if outcome == "measured" else 0)
+
+
+# Runs a script the way `python scripts/x.py` does where nothing installed the project:
+# only scripts/ is added, and every way of importing from the repository root is removed.
+WITHOUT_REPO_ROOT = """
+import importlib.util, runpy, sys
+from pathlib import Path
+
+root, script = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != root]
+assert importlib.util.find_spec("scripts") is None, "the repository root is still importable"
+sys.path.insert(0, str(script.parent))
+sys.argv = [str(script), "--help"]
+runpy.run_path(str(script), run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        screen_preseason_features,
+        screen_week_features,
+        tune_params,
+        backtest_preseason,
+        calibrate_live_wp,
+    ],
+)
+def test_a_script_starts_without_an_installed_project(tmp_path, module):
+    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    arguments = [sys.executable, "-c", WITHOUT_REPO_ROOT, str(REPO_ROOT), module.__file__]
+    completed = subprocess.run(
+        arguments, cwd=tmp_path, env=environment, capture_output=True, timeout=60, check=False
+    )
+    assert completed.returncode == 0, completed.stderr.decode()
+    assert b"usage:" in completed.stdout
 
 
 # --- Concurrency and wiring -------------------------------------------------

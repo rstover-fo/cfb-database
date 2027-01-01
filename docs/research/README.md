@@ -14,6 +14,11 @@ merged line.
    .venv/bin/python scripts/research_registry.py list --concept recruiting
    .venv/bin/python scripts/research_registry.py show P-0017
    ```
+   `list --concept` also prints the results of each matching registration, and the notes
+   about those registrations and results. A registration line starts with the overall
+   verdict, which is `PASS` if any candidate passed, so read each candidate's own verdict
+   next to its name (`rest_days_diff=PASS, other=FAIL`). `show` on a registration prints
+   the record, then each of its results, as separate JSON documents.
 2. **Register it.** Fill in the template, then add it:
    ```bash
    .venv/bin/python scripts/research_registry.py template registration > /tmp/h.json

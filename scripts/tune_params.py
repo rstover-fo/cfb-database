@@ -93,28 +93,35 @@ import sys
 import time
 from collections import defaultdict
 from collections.abc import Iterable
+from pathlib import Path
 
-from scripts.compute_adjusted_epa import (
+# Run as a file, Python puts only scripts/ on the path; without an editable install the
+# repository root is missing.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.compute_adjusted_epa import (  # noqa: E402
     CURSOR_ITERSIZE,
     LAMBDA,
     RidgeAccumulator,
     get_season_teams,
 )
-from scripts.compute_adjusted_epa_week import PLAY_QUERY_WEEK
-from scripts.compute_house_elo import (
+from scripts.compute_adjusted_epa_week import PLAY_QUERY_WEEK  # noqa: E402
+from scripts.compute_house_elo import (  # noqa: E402
     EloEngine,
     compute_team_game_counts,
     fetch_scheduled_counts,
     load_games_by_season,
     to_engine_game,
 )
-from scripts.compute_predictions import (
+from scripts.compute_predictions import (  # noqa: E402
     BLEND_ELO,
     compute_edge,
     epa_margin,
     fetch_market_from_lines,
 )
-from scripts.research_registry import NotAuthorized, require_development_season
+from scripts.research_registry import NotAuthorized, require_development_season  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)

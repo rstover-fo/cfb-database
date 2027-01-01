@@ -89,6 +89,23 @@ _RAW_COLUMNS = {
     "sdv_game_xwalk": frozenset(SDV_GAME_XWALK_PUBLICATION.columns) - {"season"},
 }
 
+# Reviewed 2026-12-31: ESPN+Fox games that upstream could not match to Yahoo.
+# yahoo_date is part of the ref.game_id_xwalk primary key, so they cannot be
+# stored. Keep the shape exact and the limit small: any other null-key row, or
+# more of these, must fail publication until it has been reviewed.
+_GAME_XWALK_YAHOO_COLUMNS = ("yahoo_date", "yahoo_game_id", "yahoo_global_game_id")
+_GAME_XWALK_NO_YAHOO_REQUIRED = (
+    "matchup_key",
+    "home_team",
+    "away_team",
+    "espn_game_id",
+    "espn_date",
+    "fox_game_id",
+    "fox_date",
+)
+_GAME_XWALK_NO_YAHOO_SOURCES = "espn+fox"
+MAX_GAME_XWALK_NO_YAHOO_ROWS = 10
+
 _PARSER_REFS = {
     "sdv_fpi_weekly": "sportsdataverse.parse_fpi_weekly",
     "sdv_team_xwalk": "sportsdataverse.parse_team_xwalk",
@@ -478,6 +495,56 @@ def _raw_row_count(raw: bytes, asset: SourcePublicationAsset, season: int) -> in
     return row_count
 
 
+def _is_reviewed_no_yahoo_row(row: dict[str, Any]) -> bool:
+    if any(row[column] is not None for column in _GAME_XWALK_YAHOO_COLUMNS):
+        return False
+    for column in _GAME_XWALK_NO_YAHOO_REQUIRED:
+        value = row[column]
+        if value is None or isinstance(value, str) and not value.strip():
+            return False
+    return row["matched_sources"] == _GAME_XWALK_NO_YAHOO_SOURCES
+
+
+def _reviewed_game_xwalk_exclusions(raw: bytes) -> int:
+    """Count null-key games in the reviewed ESPN+Fox-only shape, reading apart from the parser."""
+    try:
+        rows = pyarrow.parquet.read_table(io.BytesIO(raw)).to_pylist()
+    except Exception as error:
+        raise SourcePublicationError("sdv_game_xwalk is not a readable parquet file") from error
+    excluded = []
+    for row in rows:
+        if row["matchup_key"] is not None and row["yahoo_date"] is not None:
+            continue
+        if not _is_reviewed_no_yahoo_row(row):
+            raise SourcePublicationError(
+                "sdv_game_xwalk has a null-key row outside the reviewed ESPN+Fox-only shape"
+            )
+        excluded.append(row)
+    if len(excluded) > MAX_GAME_XWALK_NO_YAHOO_ROWS:
+        raise SourcePublicationError(
+            f"sdv_game_xwalk has {len(excluded)} ESPN+Fox-only rows without a Yahoo match; "
+            f"the reviewed limit is {MAX_GAME_XWALK_NO_YAHOO_ROWS}"
+        )
+    if excluded:
+        logger.warning(
+            "sdv_game_xwalk excluded %d reviewed ESPN+Fox-only row(s) without a Yahoo match: %s",
+            len(excluded),
+            "; ".join(
+                f"matchup_key={row['matchup_key']!r} espn_game_id={row['espn_game_id']}"
+                for row in excluded
+            ),
+        )
+    return len(excluded)
+
+
+def _expected_row_count(raw: bytes, asset: SourcePublicationAsset, season: int) -> int:
+    """Return the number of rows the parser must produce for this raw file."""
+    raw_count = _raw_row_count(raw, asset, season)
+    if asset is SDV_GAME_XWALK_PUBLICATION:
+        return raw_count - _reviewed_game_xwalk_exclusions(raw)
+    return raw_count
+
+
 def _type_sets(asset: SourcePublicationAsset) -> tuple[set[str] | frozenset[str], ...]:
     if asset is SDV_FPI_PUBLICATION:
         return _FPI_INTS, _FPI_DOUBLES, _FPI_BOOLS, _FPI_TIMESTAMPS, frozenset(), frozenset()
@@ -511,14 +578,17 @@ def _validate_scalar(asset: SourcePublicationAsset, column: str, value: Any) -> 
 
 
 def _validate_parsed_rows(
-    rows: list[dict[str, Any]], raw_count: int, asset: SourcePublicationAsset, season: int
+    rows: list[dict[str, Any]], expected_count: int, asset: SourcePublicationAsset, season: int
 ) -> None:
-    if raw_count == 0 or not rows:
+    if expected_count == 0 or not rows:
         raise SourcePublicationError(f"{asset.source_name} season file must be nonempty")
-    if raw_count > MAX_SOURCE_ROWS or len(rows) > MAX_SOURCE_ROWS:
+    if expected_count > MAX_SOURCE_ROWS or len(rows) > MAX_SOURCE_ROWS:
         raise SourcePublicationError(f"{asset.source_name} exceeds {MAX_SOURCE_ROWS} rows")
-    if len(rows) != raw_count:
-        raise SourcePublicationError(f"{asset.source_name} parser dropped or added source rows")
+    if len(rows) != expected_count:
+        raise SourcePublicationError(
+            f"{asset.source_name} parser dropped or added source rows "
+            f"(expected {expected_count}, parsed {len(rows)})"
+        )
 
     expected_columns = frozenset(asset.columns)
     keys: set[tuple[Any, ...]] = set()
@@ -795,9 +865,9 @@ def _generic_work(
         source_url=fetched.source_url,
         file_name=os.path.basename(fetched.source_url),
     )
-    raw_count = _raw_row_count(fetched.content, asset, season)
+    expected_count = _expected_row_count(fetched.content, asset, season)
     parsed_rows = list(resolve_parser(spec.parser)(fetched.content, ctx))
-    _validate_parsed_rows(parsed_rows, raw_count, asset, season)
+    _validate_parsed_rows(parsed_rows, expected_count, asset, season)
     context.stage_table = _stage_table_name(asset.source_name, run_id)
     stage = _stage_rows(
         dsn,
@@ -870,6 +940,19 @@ def _run_publication_lifecycle(
         outcome = "deferred" if deferred else "blocked" if blocked else "failed"
         result["status"] = "not_published" if deferred else outcome
         result["error"] = hooks.known_error_text(error, run_id, generation_id)
+        if interrupt is None:
+            # Only the sanitized result text: driver messages can carry the DSN.
+            pgcode = error.pgcode if isinstance(error, psycopg2.Error) else None
+            logger.log(
+                logging.WARNING if deferred else logging.ERROR,
+                "Source publication did not complete; source=%s status=%s "
+                "error_type=%s pgcode=%s detail=%s",
+                hooks.source_name,
+                result["status"],
+                type(error).__name__,
+                pgcode or "none",
+                result["error"],
+            )
         if state.published:
             context.terminal_confirmed = True
         elif state.started and not state.publish_pending:

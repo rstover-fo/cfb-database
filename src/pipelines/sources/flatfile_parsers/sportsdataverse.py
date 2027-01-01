@@ -175,24 +175,27 @@ def parse_team_xwalk(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
 def parse_game_xwalk(raw: bytes, ctx: ParseContext) -> Iterator[dict]:
     """Parse cfb_schedule_crosswalk_{season}.parquet into ref.game_id_xwalk rows.
 
-    Real columns (11, no season column -- ``ctx.season`` stamped onto every row):
-        matchup_key: large_string ("away norm|home norm" pair; 0 nulls, but
-            NOT unique alone -- rematches, e.g. conference title-game
-            rematches of the regular-season pairing, repeat the same key)
-        espn_game_id: int64 (755/1689 null in the 2025 file -- yahoo-only
-            matches)
-        fox_game_id: large_string (755/1689 null, same rows as espn_game_id)
-        yahoo_game_id, yahoo_global_game_id: large_string (0 nulls -- yahoo is
-            the one source matched-source-of-record for every row)
+    Real columns (11, no season column -- ``ctx.season`` stamped onto every row;
+    counts are from the 1,691-row 2025 file reviewed 2026-12-31):
+        matchup_key: large_string ("away norm|home norm" pair; NOT unique alone
+            -- rematches, e.g. conference title-game rematches of the
+            regular-season pairing, repeat the same key)
+        espn_game_id: int64 (757/1691 null -- yahoo-only matches)
+        fox_game_id: large_string (757/1691 null, same rows as espn_game_id)
+        yahoo_game_id, yahoo_global_game_id: large_string (2 null -- ESPN+Fox
+            games with no Yahoo match)
         home_team, away_team: large_string (full mascot names, e.g. "Ohio
             State Buckeyes" -- ESPN-style, not CFBD's bare-school spelling)
-        espn_date, fox_date: large_string "YYYY-MM-DD" (755 null, same rows)
-        yahoo_date: large_string "YYYY-MM-DD" (0 nulls)
+        espn_date, fox_date: large_string "YYYY-MM-DD" (757 null, same rows)
+        yahoo_date: large_string "YYYY-MM-DD" (2 null, same rows as
+            yahoo_game_id)
         matched_sources: large_string
 
     PK: (season, matchup_key, yahoo_date) -- yahoo_date disambiguates the
-    rematch case above (verified 0 collisions in the 2025 file) and is never
-    null, unlike espn_game_id/espn_date.
+    rematch case above. Rows with a null ``matchup_key`` or ``yahoo_date``
+    cannot be keyed and are dropped here. Receipt publication accepts only the
+    drops matching its reviewed ESPN+Fox-only shape, up to its limit (see
+    ``src/pipelines/utils/flat_file_publication.py``).
     """
     table = pyarrow.parquet.read_table(io.BytesIO(raw))
     schema_names = set(table.column_names)

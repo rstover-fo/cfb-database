@@ -468,8 +468,27 @@ BACKFILL_GAMES_QUERY = f"""
     ORDER BY start_date NULLS LAST, game_id
 """
 
+# dlt stores whole-point spreads in `spread` (bigint) and half-point spreads in
+# `spread__v_double`, never both. Reading only `spread` loses every half-point line.
 MARKET_SNAPSHOTS_QUERY = """
-    SELECT DISTINCT ON (game_id) game_id, provider, spread, captured_at
+    SELECT DISTINCT ON (game_id)
+           game_id,
+           provider,
+           COALESCE(spread__v_double, CAST(spread AS double precision)) AS spread,
+           captured_at
+    FROM betting.line_snapshots
+    WHERE game_id = ANY(%s)
+    ORDER BY game_id, CASE WHEN provider = 'consensus' THEN 0 ELSE 1 END, captured_at DESC
+"""
+
+# dlt adds `spread__v_double` only when it first loads a half point, so a table it
+# just created has `spread` alone, and every line in it is a whole number.
+MARKET_SNAPSHOTS_WHOLE_POINT_QUERY = """
+    SELECT DISTINCT ON (game_id)
+           game_id,
+           provider,
+           CAST(spread AS double precision) AS spread,
+           captured_at
     FROM betting.line_snapshots
     WHERE game_id = ANY(%s)
     ORDER BY game_id, CASE WHEN provider = 'consensus' THEN 0 ELSE 1 END, captured_at DESC
@@ -638,7 +657,23 @@ def fetch_market_from_snapshots(conn, game_ids: list[int]) -> dict[int, dict]:
         return {}
     result: dict[int, dict] = {}
     with conn.cursor() as cur:
-        cur.execute(MARKET_SNAPSHOTS_QUERY, (game_ids,))
+        # Checked on every call: a later load can add the column. pg_attribute,
+        # unlike information_schema, does not hide columns by privilege.
+        cur.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_attribute
+                WHERE attrelid = to_regclass('betting.line_snapshots')
+                  AND attname = 'spread__v_double'
+                  AND NOT attisdropped
+            )
+            """
+        )
+        has_half_points = cur.fetchone()[0]
+        cur.execute(
+            MARKET_SNAPSHOTS_QUERY if has_half_points else MARKET_SNAPSHOTS_WHOLE_POINT_QUERY,
+            (game_ids,),
+        )
         for game_id, provider, spread, captured_at in cur.fetchall():
             result[game_id] = {
                 "provider": provider,

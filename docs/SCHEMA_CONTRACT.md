@@ -15,6 +15,16 @@ Last updated: 2027-01-01
 
 ## Recent Contract Changes
 
+- **2027-01-01 — `api.line_movement.spread` includes half points (prepared, not
+  deployed).** Migration `088_line_movement_half_points.sql` recreates the view.
+  Half-point spreads were stored in a second column that the view did not read, so
+  they appeared as NULL. `spread` changes from `bigint` to `double precision`. In
+  JSON, whole-number lines look the same and half-point lines now have a value.
+  Column names, order, row grain and readers are unchanged. Separately, and with no
+  migration, new rows in `api.game_predictions` and `api.scored_matchup_edges` now
+  carry half-point lines and their edges. Predictions stored earlier are not
+  changed. See
+  [Half-point spreads](warehouse-operations.md#half-point-spreads).
 - **2027-01-01 — Transfer portal history (prepared, not deployed).** Migration
   `087_transfer_portal_history.sql` adds the private, append-only tables
   `recruiting.transfer_portal_checks` and `recruiting.transfer_portal_changes`.
@@ -980,7 +990,7 @@ These are the primary PostgREST-accessible views. Queries go through Supabase cl
 | `api.team_returning_production` | **Deployed** | -- | Returning production by team-season: total and percent of last season's PPA returning. One row per team-season. Columns: season, team, conference, total_ppa, total_passing_ppa, total_receiving_ppa, total_rushing_ppa, returning_ppa_pct, returning_passing_ppa_pct, returning_receiving_ppa_pct, returning_rushing_ppa_pct, usage, passing_usage, receiving_usage, rushing_usage, returning_rank |
 | `api.player_usage_leaders` | **Deployed** | -- | Player usage rates by season: share of team plays overall and by down/situation. One row per season-athlete. Columns: season, athlete_id, player_name, position, team, conference, usage_overall, usage_pass, usage_rush, usage_first_down, usage_second_down, usage_third_down, usage_standard_downs, usage_passing_downs |
 | `api.team_ats` | **Deployed** | -- | Team against-the-spread (ATS) records by season. One row per team-season. Columns: season, team_id, team, conference, games, ats_wins, ats_losses, ats_pushes, avg_cover_margin, ats_win_pct |
-| `api.line_movement` | **Deployed** | -- | Betting line movement history from append-only daily snapshots of pending games. One row per (game, provider, captured_at) snapshot. Columns: captured_at, game_id, season, week, home_team, away_team, provider, spread, formatted_spread, over_under, home_moneyline, away_moneyline, line_hash |
+| `api.line_movement` | **Deployed** | -- | Betting line movement history from append-only daily snapshots of pending games. One row per (game, provider, captured_at) snapshot. Columns: captured_at, game_id, season, week, home_team, away_team, provider, spread, formatted_spread, over_under, home_moneyline, away_moneyline, line_hash. `spread` is the home team's line in points; negative means the home team is favored. Half points are NULL until migration 088 is deployed. |
 | `api.game_drives` | **Live** | 183,603 | Drive-by-drive summary for a game, one row per possession. Columns: game_id, season, drive_number, offense, defense, start_period, start_yards_to_goal, end_yards_to_goal, plays, yards, drive_result, scoring, start_offense_score, end_offense_score, start_defense_score, end_defense_score, start_time_minutes, start_time_seconds, elapsed_minutes, elapsed_seconds, is_home_offense |
 | `api.game_plays` | **Live** | 3,611,707 | Play-by-play for a game, one row per snap, unfiltered by play type (cfb-app filters client-side). Columns: game_id, season, drive_number, play_number, offense, defense, period, clock_minutes, clock_seconds, down, distance, yards_to_goal, yards_gained, play_type, play_text, ppa, scoring, offense_score, defense_score |
 | `api.poll_rankings` | **Live** | ~31,000 | Weekly poll rankings (AP Top 25, Coaches Poll, CFP, etc). Columns: season, season_type, week, poll, rank, school, conference, first_place_votes, points. Filter `season_type = 'regular'` for weekly polls; final poll is `season_type = 'postseason'` (week 1). Tied teams share a rank (next rank skipped) |
@@ -1385,7 +1395,7 @@ not proof of a withdrawal. `anon`, `authenticated`, `service_role` and
 | `stats` | `team_season_stats`, `player_season_stats`, `advanced_team_stats`, `advanced_game_stats`, `game_havoc`, `play_stats`, `player_usage`, `player_returning`, `passing_plays`, `passing_player_games`, `passing_team_games`, `passing_player_season`, `passing_team_season`, `rushing_plays`, `rushing_player_games`, `rushing_team_games`, `rushing_player_season`, `rushing_team_season` |
 | `ratings` | `sp_ratings`, `sp_conference_ratings`, `elo_ratings`, `fpi_ratings`, `srs_ratings`, `core_ratings` |
 | `recruiting` | `recruits`, `team_recruiting`, `team_talent`, `transfer_portal`, `recruiting_groups`, `transfer_portal_checks`, `transfer_portal_changes` (last two private and append-only, prepared, not deployed) |
-| `betting` | `lines`, `team_ats`, `line_snapshots` (append-only line movement snapshots, no PK, `captured_at` stamped per run) |
+| `betting` | `lines`, `team_ats`, `line_snapshots` (append-only line movement snapshots, no PK, `captured_at` stamped per run; read the spread as `COALESCE(spread__v_double, spread)`) |
 | `draft` | `draft_picks` |
 | `metrics` | `ppa_teams`, `ppa_games`, `ppa_players_season`, `ppa_players_games`, `pregame_win_probability`, `fg_expected_points`, `wepa_team_season`, `wepa_players_passing`, `wepa_players_rushing`, `wepa_players_kicking` |
 | `ref` | `conferences`, `venues`, `coaches`, `coaches__seasons`, `play_types`, `play_stat_types`, `teams__alternate_names`, `teams__logos` |

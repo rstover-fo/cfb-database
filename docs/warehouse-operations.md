@@ -404,6 +404,42 @@ SELECT * FROM (
 WHERE change_type <> 'removed';
 ```
 
+## Half-point spreads
+
+dlt stores whole-point spreads in `betting.line_snapshots.spread` (`bigint`) and
+half-point spreads in `spread__v_double`. Every reader must combine them:
+
+```sql
+COALESCE(spread__v_double, CAST(spread AS double precision)) AS spread
+```
+
+If both are ever set, the second column wins, because the first cannot hold a half
+point. `betting.lines` is not split.
+
+dlt adds `spread__v_double` only when it first loads a half point. Until then the
+prediction scripts read `spread` alone. They check for the column on every read.
+
+Do not add a dlt type hint for `spread`, and do not change the column's type. dlt
+keeps its own copy of the schema, so the split comes back, or Postgres rounds the
+half points.
+
+Before this fix, the prediction scripts read only `spread`. Predictions stored
+then have no line or edge when the line was a half point.
+
+- **Upcoming games** correct themselves at the next daily load.
+- **Completed games** stay as they are, because stored predictions cannot be
+  changed. In `marts.prediction_accuracy`, 2026 figures against the spread, and
+  every figure at edge thresholds above 0, cover only whole-number lines for those
+  games.
+
+Migration 088 corrects `api.line_movement`. It is listed in both manifests. Apply it
+with the `Deploy Schema` workflow: `managed_plan`, then `managed_upgrade`. An upgrade
+applies every pending entry, so read the plan first. Until then, the catalog drift
+check reports the view and `scripts/run_source_receipt_canary.py` fails.
+
+2026 accuracy is a holdout result. If you see it while working on a model, record an
+[exposure](research/README.md#the-2026-season).
+
 ## Workflow refresh dependencies (F10)
 
 The daily workflow runs load/compute, calls the reusable flat-file workflow,

@@ -46,6 +46,11 @@ would pass this tripwire silently (the affected metric going NULL in
 returning-production / player-usage / defensive-havoc / features.team_week
 outputs) if they weren't tracked here too.
 
+betting.line_snapshots was added on 2027-01-01. api.line_movement,
+scripts/compute_predictions.py and docs/arena/forecasts.sql read its spread.
+Until then, two of the three read only the base column and lost every
+half-point line.
+
 The rushing GAME-grain tables (stats.rushing_player_games,
 stats.rushing_team_games) carry far more twins (39 and 68 respectively, as
 of 2026-09-03) than the season-grain tables -- new ones appear routinely as
@@ -114,6 +119,10 @@ from __future__ import annotations
 # group (e) allow-lists (allowed_player_twins / allowed_team_twins) only
 # cover stats.rushing_player_season / stats.rushing_team_season -- so this
 # table's allow-list is not mirrored there.
+#
+# betting.line_snapshots: spread holds whole points and spread__v_double holds
+# half points. Readers put the twin first, because the bigint column cannot hold
+# a half point. tests/test_half_point_spreads.py pins each reader.
 EXPECTED_VARIANT_TWINS: dict[str, frozenset[str]] = {
     "stats.rushing_player_season": frozenset(
         {
@@ -173,6 +182,7 @@ EXPECTED_VARIANT_TWINS: dict[str, frozenset[str]] = {
             "offense__total_havoc_events__v_double",
         }
     ),
+    "betting.line_snapshots": frozenset({"spread__v_double"}),
 }
 
 

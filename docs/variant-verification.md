@@ -19,6 +19,9 @@ must still handle dlt variants themselves.
    NULL and zero semantics. The established numeric pattern is
    `COALESCE(base::double precision, base__v_double)`. Register the supported
    variant after verifying every affected consumer.
+   dlt fills only one of the two, so either order gives the same value.
+   `betting.line_snapshots` puts the variant first, because its `bigint` base
+   cannot hold a half point if the two ever disagree.
 3. If no maintained consumer reads the metric, add its exact name to the
    reviewed raw-only registry with the review rationale. Do not use wildcard
    prefixes or automatically accept the live catalog.

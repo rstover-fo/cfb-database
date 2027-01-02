@@ -50,8 +50,9 @@
 | recruiting.recruits | height__v_double | double precision | Merge into `height`, drop variant |
 | metrics.ppa_teams | defense__first_down__v_double | double precision | Merge into correct column, drop |
 | metrics.pregame_win_probability | spread__v_double | double precision | Merge into `spread`, drop variant |
+| betting.line_snapshots | spread__v_double | double precision | Keep both; readers combine them ([why](warehouse-operations.md#half-point-spreads)) |
 
-Only 3 actual variant columns in user data tables. dlt internal tables also have some but those are managed by dlt.
+This table is not a full list. The first three were merged once by `009_variant_columns.sql`, and dlt has since created them again. Reviewed variants are in `src/pipelines/utils/variant_twins.py`.
 
 ## Existing Indexes & Constraints
 

@@ -26,6 +26,7 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -427,10 +428,11 @@ def overlap(ranks: np.ndarray, committee: np.ndarray, size: int) -> int:
     return int(((ranks <= size) & (committee <= size)).sum())
 
 
-def rank_error(ranks: np.ndarray, committee: np.ndarray) -> float:
+def rank_error(ranks: np.ndarray, committee: np.ndarray) -> Fraction:
     """Mean absolute error over the committee's top 12; ranks past 25 count as 26."""
     field = committee <= FIELD
-    return float(np.abs(np.minimum(ranks, UNRANKED) - committee)[field].mean())
+    total = np.abs(np.minimum(ranks, UNRANKED) - committee)[field].sum()
+    return Fraction(int(total), int(field.sum()))
 
 
 def field_probabilities(scores: np.ndarray, draws: int = DRAWS, seed: int = SEED) -> np.ndarray:
@@ -482,8 +484,9 @@ def walk_forward(seasons: dict[int, Season], first: int, last: int) -> list[Hold
     return results
 
 
-def _mean(results: Sequence[Holdout], name: str, measure) -> float:
-    return float(np.mean([measure(r.ranks[name], r.committee) for r in results]))
+def _mean(results: Sequence[Holdout], name: str, measure) -> Fraction:
+    """Exact, so that equal totals compare equal however the seasons split them."""
+    return Fraction(sum(measure(r.ranks[name], r.committee) for r in results), len(results))
 
 
 def summarize(results: Sequence[Holdout]) -> dict[str, float]:
@@ -498,12 +501,13 @@ def summarize(results: Sequence[Holdout]) -> dict[str, float]:
     hits, error = _mean(results, "model", top12), _mean(results, "model", rank_error)
     best_hits = max(_mean(results, name, top12) for name in ("elo", "record"))
     best_error = min(_mean(results, name, rank_error) for name in ("elo", "record"))
+    # Subtract as fractions and round once: the pass mark's "< 0" must fail an exact tie.
     return {
-        "top12_overlap_mean": hits,
-        "top12_overlap_delta": hits - best_hits,
-        "rank_error_mean": error,
-        "rank_error_delta": error - best_error,
-        "top4_overlap_mean": _mean(results, "model", top4),
+        "top12_overlap_mean": float(hits),
+        "top12_overlap_delta": float(hits - best_hits),
+        "rank_error_mean": float(error),
+        "rank_error_delta": float(error - best_error),
+        "top4_overlap_mean": float(_mean(results, "model", top4)),
         "top12_brier": float(np.mean([r.brier for r in results])),
     }
 
@@ -512,7 +516,7 @@ def report(results: Sequence[Holdout], values: dict[str, float]) -> None:
     for r in results:
         scores = " ".join(
             f"{name}_top12={overlap(ranks, r.committee, FIELD)} "
-            f"{name}_error={rank_error(ranks, r.committee):.2f}"
+            f"{name}_error={float(rank_error(ranks, r.committee)):.2f}"
             for name, ranks in r.ranks.items()
         )
         print(f"HOLDOUT season={r.season} train={r.train[0]}-{r.train[-1]} {scores}")

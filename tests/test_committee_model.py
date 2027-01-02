@@ -320,6 +320,49 @@ def test_deltas_use_the_better_baseline():
     assert set(values) == set(registry.COMMITTEE_METRICS)
 
 
+def off_by(places: int) -> np.ndarray:
+    """A ranking with total rank error `places`: the committee's #12 sits that far down."""
+    ranks = np.arange(1, 31)
+    ranks[[11, 11 + places]] = ranks[[11 + places, 11]]
+    return ranks
+
+
+@pytest.mark.parametrize(
+    ("model_totals", "delta", "verdict"),
+    [
+        # 24 ranks each, split differently: averaging twelfths as floats gave -2.8e-17.
+        ((5, 1, 2, 2, 5, 4, 1, 4), 0.0, "FAIL"),
+        # One rank better in total, the smallest real improvement.
+        ((5, 1, 2, 2, 5, 4, 1, 3), -1 / 96, "PASS"),
+    ],
+    ids=["exact_tie", "one_rank_better"],
+)
+def test_rank_error_must_improve_on_the_baseline_total(model_totals, delta, verdict):
+    committee = np.array([*range(1, 26), *[model.UNRANKED] * 5])
+    baseline_totals = (2, 4, 3, 4, 5, 1, 4, 1)
+    results = [
+        model.Holdout(
+            season=season,
+            train=tuple(range(2014, season)),
+            coefficients=np.zeros(3),
+            ranks={"model": off_by(ours), "elo": off_by(14), "record": off_by(theirs)},
+            committee=committee,
+            teams=tuple(f"Team {i}" for i in range(30)),
+            brier=0.05,
+        )
+        for season, ours, theirs in zip(
+            range(2018, 2026), model_totals, baseline_totals, strict=True
+        )
+    ]
+    values = model.summarize(results)
+    assert values["top12_overlap_mean"] == 11
+    assert values["top12_overlap_delta"] == 0
+    assert values["rank_error_delta"] == delta
+    body = latest_registration(registry.check(ROOT)[0])["body"]
+    measurement = {"unit": registry.MODEL_UNIT, "n": len(results), "values": values}
+    assert registry.judge(body, "development", "measured", [measurement])["verdict"] == verdict
+
+
 # --- Results ----------------------------------------------------------------
 
 

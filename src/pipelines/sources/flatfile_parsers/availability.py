@@ -22,13 +22,20 @@ tests/fixtures/flatfiles/FINDINGS.md section 3):
   JSON/PDF endpoint discoverable via static fetch (FINDINGS 3b-3d). These are
   permanent ``gaps`` entries until a headless-browser step exists.
 
+Only football availability reports are archived. The Big Ten index pages also
+link record books and media guides for other sports, so every link is checked by
+``is_football_availability_report`` (words in the file name and link text).
+Links that fail are never fetched; a warning names them, so a report with an
+unexpected name can be noticed.
+
 Contract:
 - ``archive(db_url, season, fetch)`` performs discovery + archival for Big Ten
-  and returns ``{"fetched": int, "new": int, "gaps": list[str]}``. ``gaps``
-  always includes SEC/B12/CFP (documented JS-widget block) and additionally
-  names "B1G" when Big Ten index discovery itself fails outright (every index
-  variant errors, or none yield any PDF links) -- a real discovery failure
-  must surface as a gap, never silently produce zero rows.
+  and returns ``{"fetched": int, "new": int, "gaps": list[str], "rejected":
+  int}``. ``rejected`` counts the links that were not football availability
+  reports. ``gaps`` always includes SEC/B12/CFP (documented JS-widget block) and
+  additionally names "B1G" when every index variant errors or none yields a
+  football availability report, even if other PDFs were found -- a real
+  discovery failure must surface as a gap, never silently produce zero rows.
 - Discovery/filename-hint helpers (URL pattern building, link extraction,
   conference/date/week parsing from URLs) are pure functions, unit-tested
   without network.
@@ -44,7 +51,7 @@ import logging
 import re
 from datetime import date
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import psycopg2
 
@@ -52,7 +59,13 @@ from ...utils import load_ledger
 from ...utils.file_fetcher import fetch_file
 from ..flat_files import ParseContext
 
-__all__ = ["archive", "bigten_index_urls", "extract_pdf_links", "parse_report_hint"]
+__all__ = [
+    "archive",
+    "bigten_index_urls",
+    "extract_pdf_links",
+    "is_football_availability_report",
+    "parse_report_hint",
+]
 
 _ = ParseContext  # imported for signature parity; archiver defines its own flow
 
@@ -78,19 +91,47 @@ _CDN_LINK_RE = re.compile(
 )
 
 
-class _AnchorHrefExtractor(HTMLParser):
-    """Collects every ``<a href="...">`` value in document order."""
+_UUID_PREFIX_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}[-_ ]?", re.IGNORECASE)
+_JOINED_WORDS_RE = re.compile(
+    r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[0-9])(?=[A-Za-z])|(?<=[A-Za-z])(?=[0-9])"
+)
+_OTHER_SPORT_RE = re.compile(
+    r"\b(?:[mw]bb|[mw]bkb|basketball|[mw]vb|volleyball|baseball|softball|[mw]ten|tennis"
+    r"|[mw]sw(?:m|im)?|swim|swimming|diving|[mw]soc|soccer|[mw]hoc|hockey|[mw]lax|lacrosse"
+    r"|wrestling|gymnastics|[mw]golf|golf|track|xc|cross country|rowing)\b"
+)
+_OTHER_DOCUMENT_RE = re.compile(
+    r"\b(?:records?|guides?|polic(?:y|ies)|notes|stats|statistics|annual|financial|attendance"
+    r"|officiating)\b"
+)
+_REPORT_RE = re.compile(r"\breport(?:s|ing)?\b")
+_FOOTBALL_REPORT_RE = re.compile(r"\b(?:fb|football|bowls?|(?:week|wk) ?\d+)\b")
+
+
+class _AnchorExtractor(HTMLParser):
+    """Collects every ``<a href="...">`` value and its text in document order."""
 
     def __init__(self):
         super().__init__()
-        self.hrefs: list[str] = []
+        self.anchors: list[tuple[str, str]] = []
+        self._open = False
 
     def handle_starttag(self, tag, attrs):
         if tag.lower() != "a":
             return
-        for name, value in attrs:
-            if name.lower() == "href" and value:
-                self.hrefs.append(value)
+        href = next((value for name, value in attrs if name.lower() == "href" and value), None)
+        self._open = href is not None
+        if href is not None:
+            self.anchors.append((href, ""))
+
+    def handle_data(self, data):
+        if self._open:
+            href, text = self.anchors[-1]
+            self.anchors[-1] = (href, text + data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "a":
+            self._open = False
 
 
 def bigten_index_urls(season: int) -> list[str]:
@@ -108,35 +149,57 @@ def bigten_index_urls(season: int) -> list[str]:
     return urls
 
 
-def extract_pdf_links(html: str, base_url: str) -> list[str]:
-    """Pull availability-report PDF links out of a Big Ten index page.
+def _linked_files(html: str, base_url: str) -> dict[str, str]:
+    """Every linked file on a Big Ten index page, with all of its link text.
 
     Two forms observed (FINDINGS.md sec 3a): legacy ``<a href=...pdf>``
     anchors (resolved against ``base_url``), and CDN
     ``.../api/media/file/{uuid}-...pdf`` URLs that may appear as bare text
-    (e.g. inside inline JSON/script data) rather than anchor hrefs. Returns
-    links in document order, deduplicated.
+    (e.g. inside inline JSON/script data) rather than anchor hrefs.
     """
-    parser = _AnchorHrefExtractor()
+    parser = _AnchorExtractor()
     parser.feed(html)
 
-    links: list[str] = []
-    seen: set[str] = set()
-
-    for href in parser.hrefs:
+    files: dict[str, str] = {}
+    for href, text in parser.anchors:
         if href.lower().endswith(".pdf"):
             url = urljoin(base_url, href)
-            if url not in seen:
-                seen.add(url)
-                links.append(url)
+            files[url] = f"{files.get(url, '')} {text}".strip()
 
     for match in _CDN_LINK_RE.finditer(html):
-        url = match.group(0).rstrip(").,;")
-        if url not in seen:
-            seen.add(url)
-            links.append(url)
+        files.setdefault(match.group(0).rstrip(").,;"), "")
 
-    return links
+    return files
+
+
+def extract_pdf_links(html: str, base_url: str) -> list[str]:
+    """Every linked file on an index page, of any kind, in order and without repeats."""
+    return list(_linked_files(html, base_url))
+
+
+def _words(value: str) -> str:
+    """Lower-case words, one space apart. ``FBReporting_Week-5`` is ``fb reporting week 5``."""
+    value = _JOINED_WORDS_RE.sub(" ", unquote(value))
+    value = re.sub(r"[^a-z0-9]+", " ", value.casefold())
+    return re.sub(r"(?<=[a-z])(?=report)", " ", value).strip()
+
+
+def is_football_availability_report(url: str, link_text: str = "") -> bool:
+    """Whether a link names a football availability report.
+
+    Checks words, not one file name pattern, because names differ between
+    seasons. Another sport or document type always rejects.
+    """
+    file_name = unquote(urlparse(url).path).rsplit("/", 1)[-1]
+    if not file_name.lower().endswith(".pdf"):
+        return False
+    stem = _UUID_PREFIX_RE.sub("", file_name[: -len(".pdf")])
+    words = f"{_words(stem)} {_words(link_text)}"
+    if _OTHER_SPORT_RE.search(words) or _OTHER_DOCUMENT_RE.search(words):
+        return False
+    if "availability" in words.split():
+        return True
+    return bool(_REPORT_RE.search(words) and _FOOTBALL_REPORT_RE.search(words))
 
 
 def parse_report_hint(url: str) -> dict:
@@ -179,15 +242,13 @@ def parse_report_hint(url: str) -> dict:
     return result
 
 
-def _discover_bigten_links(season: int, fetch) -> tuple[list[str], int, bool]:
-    """Fetch every index URL variant and merge extracted PDF links.
+def _discover_bigten_links(season: int, fetch) -> tuple[list[str], list[str], int]:
+    """Fetch every index URL variant and sort the linked files.
 
-    Returns (links, requests_made, any_index_fetch_succeeded).
+    Returns (football availability reports, other files, requests made).
     """
-    links: list[str] = []
-    seen: set[str] = set()
+    found: dict[str, bool] = {}
     requests_made = 0
-    any_ok = False
 
     for index_url in bigten_index_urls(season):
         requests_made += 1
@@ -197,14 +258,13 @@ def _discover_bigten_links(season: int, fetch) -> tuple[list[str], int, bool]:
             logger.warning("B1G index fetch failed for %s: %s", index_url, e)
             continue
 
-        any_ok = True
         html = fetched.content.decode("utf-8", errors="replace")
-        for link in extract_pdf_links(html, index_url):
-            if link not in seen:
-                seen.add(link)
-                links.append(link)
+        for link, text in _linked_files(html, index_url).items():
+            found[link] = found.get(link, False) or is_football_availability_report(link, text)
 
-    return links, requests_made, any_ok
+    links = [link for link, is_report in found.items() if is_report]
+    rejected = [link for link, is_report in found.items() if not is_report]
+    return links, rejected, requests_made
 
 
 def archive(db_url: str | None, *, season: int, fetch=None) -> dict:
@@ -216,7 +276,8 @@ def archive(db_url: str | None, *, season: int, fetch=None) -> dict:
         fetch: Injectable fetcher (defaults to file_fetcher.fetch_file) for tests.
 
     Returns:
-        {"fetched": n_requests, "new": n_new_rows, "gaps": [conference, ...]}
+        {"fetched": n_requests, "new": n_new_rows, "gaps": [conference, ...],
+        "rejected": n_links_that_are_not_football_availability_reports}
     """
     fetch = fetch or fetch_file
     dsn = db_url or load_ledger.get_db_url()
@@ -227,10 +288,16 @@ def archive(db_url: str | None, *, season: int, fetch=None) -> dict:
 
     conn = psycopg2.connect(dsn)
     try:
-        links, index_requests, any_index_ok = _discover_bigten_links(season, fetch)
+        links, rejected, index_requests = _discover_bigten_links(season, fetch)
         fetched += index_requests
+        if rejected:
+            logger.warning(
+                "B1G: skipped %d linked files that are not football availability reports: %s",
+                len(rejected),
+                ", ".join(unquote(link.rsplit("/", 1)[-1]) for link in rejected),
+            )
 
-        if not any_index_ok or not links:
+        if not links:
             gaps.append("B1G")
         else:
             with conn.cursor() as cur:
@@ -271,4 +338,4 @@ def archive(db_url: str | None, *, season: int, fetch=None) -> dict:
     finally:
         conn.close()
 
-    return {"fetched": fetched, "new": new, "gaps": gaps}
+    return {"fetched": fetched, "new": new, "gaps": gaps, "rejected": len(rejected)}

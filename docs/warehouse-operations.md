@@ -36,6 +36,7 @@ These commands operate on an explicitly selected, authorized warehouse; use
 | Flat-file ingestion | `scripts/load_flat_files.py --due` |
 | Check upstream preseason availability | `scripts/probe_offseason_availability.py` |
 | List games a regular quarterback did not appear in | `scripts/did_not_appear.py` (read-only; see its [study](plans/2027-01-01-did-not-appear-study.md)) |
+| Run a private forecast contest | `scripts/forecast_arena.py` (local file only, no database; see [Forecast arena](arena/README.md)) |
 | Compare production with the managed build | `.github/workflows/catalog-drift.yml` (read-only; see [Catalog drift check](#catalog-drift-check)) |
 
 Read relevant workflow/CLI options before execution. Direct application is a

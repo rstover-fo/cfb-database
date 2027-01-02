@@ -57,3 +57,6 @@ logs/
 
 # PR Lens writes its previews here. They are rebuilt on demand.
 .pr-lens/
+
+# Private forecast arena entries (licensed CFBD and sportsbook numbers)
+.arena/

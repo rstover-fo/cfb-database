@@ -432,10 +432,8 @@ then have no line or edge when the line was a half point.
   every figure at edge thresholds above 0, cover only whole-number lines for those
   games.
 
-Migration 088 corrects `api.line_movement`. It is listed in both manifests. Apply it
-with the `Deploy Schema` workflow: `managed_plan`, then `managed_upgrade`. An upgrade
-applies every pending entry, so read the plan first. Until then, the catalog drift
-check reports the view and `scripts/run_source_receipt_canary.py` fails.
+Migration 088 corrects `api.line_movement`. It is listed in both manifests and is
+deployed to production.
 
 2026 accuracy is a holdout result. If you see it while working on a model, record an
 [exposure](research/README.md#the-2026-season).

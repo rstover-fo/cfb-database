@@ -468,8 +468,14 @@ BACKFILL_GAMES_QUERY = f"""
     ORDER BY start_date NULLS LAST, game_id
 """
 
+# dlt stores whole-point spreads in `spread` (bigint) and half-point spreads in
+# `spread__v_double`, never both. Reading only `spread` loses every half-point line.
 MARKET_SNAPSHOTS_QUERY = """
-    SELECT DISTINCT ON (game_id) game_id, provider, spread, captured_at
+    SELECT DISTINCT ON (game_id)
+           game_id,
+           provider,
+           COALESCE(spread__v_double, CAST(spread AS double precision)) AS spread,
+           captured_at
     FROM betting.line_snapshots
     WHERE game_id = ANY(%s)
     ORDER BY game_id, CASE WHEN provider = 'consensus' THEN 0 ELSE 1 END, captured_at DESC

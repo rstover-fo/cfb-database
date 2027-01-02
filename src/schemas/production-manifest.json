@@ -59,6 +59,11 @@
       "id": "warehouse.recruiting.087",
       "path": "src/schemas/migrations/087_transfer_portal_history.sql",
       "kind": "immutable"
+    },
+    {
+      "id": "warehouse.betting.088",
+      "path": "src/schemas/migrations/088_line_movement_half_points.sql",
+      "kind": "immutable"
     }
   ],
   "version": 1

@@ -87,6 +87,9 @@ MART_TABLE_MAP: dict[Path, list[str]] = {
         "stats.player_returning"
     ],
     PROJECT_ROOT / "src" / "schemas" / "marts" / "032_player_usage.sql": ["stats.player_usage"],
+    PROJECT_ROOT / "src" / "schemas" / "api" / "024_line_movement.sql": ["betting.line_snapshots"],
+    PROJECT_ROOT / "scripts" / "compute_predictions.py": ["betting.line_snapshots"],
+    PROJECT_ROOT / "docs" / "arena" / "forecasts.sql": ["betting.line_snapshots"],
 }
 
 
@@ -158,7 +161,7 @@ def _v_double_tokens(path: Path) -> set[str]:
 
 class TestAllowListsMatchMarts:
     """Every twin the Python allow-lists know about must actually be
-    COALESCEd by one of the eight files in MART_TABLE_MAP (the
+    COALESCEd by one of the files in MART_TABLE_MAP (the
     rushing/passing charting family plus defensive_havoc/
     returning_production/player_usage, plus scripts/build_features.py as a
     second mapped consumer of stats.game_havoc), and vice versa -- a twin

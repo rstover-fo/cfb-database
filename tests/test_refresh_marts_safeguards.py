@@ -152,9 +152,6 @@ def test_analyze_failure_after_refresh_still_succeeds(caplog):
     connection.rollback.assert_called_once()
 
 
-NESTLOOP_OFF = "SET LOCAL enable_nestloop = off"
-
-
 def _transaction_log(connection, failing_sql=None, error=None):
     """Record statements and transaction ends on both cursor styles, in order."""
     log = []
@@ -170,50 +167,22 @@ def _transaction_log(connection, failing_sql=None, error=None):
     return log
 
 
-def test_nestloop_is_off_inside_the_player_game_epa_refresh_transaction():
-    connection = MagicMock()
-    log = _transaction_log(connection)
-
-    assert runner.refresh_view("marts.player_game_epa", connection, True, False) is True
-
-    assert log == [
-        NESTLOOP_OFF,
-        "REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa",
-        "COMMIT",
-        "ANALYZE marts.player_game_epa",
-        "COMMIT",
-    ]
-
-
-@pytest.mark.parametrize(
-    "failing_sql",
-    [NESTLOOP_OFF, "REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa"],
-)
-def test_failed_player_game_epa_refresh_rolls_the_setting_back(failing_sql):
-    connection = MagicMock()
-    log = _transaction_log(connection, failing_sql=failing_sql)
-
-    assert runner.refresh_view("marts.player_game_epa", connection, True, False) is False
-
-    assert log[0] == NESTLOOP_OFF
-    assert log[-1] == "ROLLBACK"
-    assert "COMMIT" not in log
-
-
-@pytest.mark.parametrize(
-    "view",
-    ["marts.player_season_epa", "marts.player_game_epa_other", "marts.play_epa"],
-)
-def test_other_views_keep_the_default_planner(view):
+@pytest.mark.parametrize("view", ["marts.player_game_epa", "marts.player_season_epa"])
+def test_refresh_keeps_the_default_planner(view):
     connection = MagicMock()
     log = _transaction_log(connection)
 
     assert runner.refresh_view(view, connection, True, False) is True
 
-    assert not any("enable_" in sql for sql in log)
+    assert log == [
+        f"REFRESH MATERIALIZED VIEW CONCURRENTLY {view}",
+        "COMMIT",
+        f"ANALYZE {view}",
+        "COMMIT",
+    ]
 
 
-def test_later_views_do_not_inherit_the_setting_after_a_timeout(monkeypatch):
+def test_timed_out_view_rolls_back_and_later_views_still_refresh(monkeypatch):
     connection = MagicMock()
     graph = RefreshGraph(
         [
@@ -235,28 +204,21 @@ def test_later_views_do_not_inherit_the_setting_after_a_timeout(monkeypatch):
 
     assert runner.refresh_marts(views=["marts.player_game_epa", "marts.after"]) == 1
 
-    start = log.index(NESTLOOP_OFF)
-    assert log[start + 1 : start + 4] == [
-        "REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa",
+    start = log.index("REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa")
+    assert log[start + 1 :] == [
         "ROLLBACK",
         "REFRESH MATERIALIZED VIEW CONCURRENTLY marts.after",
+        "COMMIT",
+        "ANALYZE marts.after",
+        "COMMIT",
     ]
-    assert [sql for sql in log if "enable_" in sql] == [NESTLOOP_OFF]
 
 
-def test_planner_settings_name_registered_views():
-    assert set(runner.REFRESH_PLANNER_SETTINGS) == {"marts.player_game_epa"}
-    assert set(runner.REFRESH_PLANNER_SETTINGS) <= set(runner.REFRESH_GRAPH.assets)
-
-
-def test_dry_run_shows_the_setting_inside_its_transaction(capsys):
+def test_dry_run_prints_the_bare_refresh_and_analyze(capsys):
     assert runner.refresh_view("marts.player_game_epa", None, True, True) is True
 
     assert capsys.readouterr().out.splitlines() == [
-        "  BEGIN;",
-        f"  {NESTLOOP_OFF};",
         "  REFRESH MATERIALIZED VIEW CONCURRENTLY marts.player_game_epa;",
-        "  COMMIT;",
         "  ANALYZE marts.player_game_epa;",
     ]
 

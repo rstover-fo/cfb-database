@@ -241,22 +241,27 @@ due, or a historical run whose campaign is already complete. An issue that lists
 current-season arm joined a per-game athlete-name aggregate, which has no index,
 and Postgres estimated a single row on the other side. It chose a nested loop
 that rereads the aggregate for each row. A plain `EXPLAIN` against production on
-2026-12-31 showed this plan. Run times under the fixes below have not been
-measured.
+2026-12-31 showed this plan.
 
-Two changes address it:
+`011_player_game_epa.sql` now computes the athlete name with a window function in
+its first scan of `stats.play_stats`, so there is no join to plan badly. Columns,
+types and grain are unchanged. The mart release
+`deploys/mart-releases/player-game-epa-window.json` applied the rewrite on
+2026-12-31 at 19:36 UTC (1:36 PM CT), before the next day's load, in this
+[`Deploy Schema` run](https://github.com/rstover-fo/cfb-database/actions/runs/53026363200).
 
-- **Stopgap.** `scripts/refresh_marts.py` runs `SET LOCAL enable_nestloop = off`
-  in the transaction that refreshes this one view (`REFRESH_PLANNER_SETTINGS`).
-  The commit or rollback reverts it, so other views plan as before. It applies
-  as soon as the script change is on the branch the job runs. It does not cover
-  `marts.refresh_all()` or a hand-typed `REFRESH`.
-- **Rewrite.** `011_player_game_epa.sql` computes the athlete name with a window
-  function in its first scan of `stats.play_stats`, so there is no join to plan
-  badly. Columns, types and grain are unchanged. It takes effect only when the
-  mart release `deploys/mart-releases/player-game-epa-window.json` is applied.
+`scripts/refresh_marts.py` also turned nested loops off for this one refresh as a
+temporary measure. It now leaves the planner at its defaults for every view. The
+[daily load on 2027-01-01](https://github.com/rstover-fo/cfb-database/actions/runs/53173634306)
+refreshed `marts.player_game_epa` in 11.94 s and `marts.player_season_epa` in
+10.42 s. It ran at commit `1e2aa9e`, which still turned nested loops off, so it
+does not measure a refresh with them on. The first daily load without the
+setting, scheduled for 3:23 AM CT (09:23 UTC), is that check. A timeout there
+could come from a bad plan despite the rewrite, from blocking, or from load.
+Reverting the PR that removed the setting restores the previous planner setting.
 
-To release the rewrite, run the `Deploy Schema` workflow with `action: apply`
+The release was run with the procedure below, which can be repeated. Run the
+`Deploy Schema` workflow with `action: apply`
 and `mart_release: deploys/mart-releases/player-game-epa-window.json`, first
 with `plan: true` and then with `plan: false`. Leave `files` and `refresh` empty.
 The release rebuilds `marts.player_game_epa` and `marts.player_season_epa` in
@@ -270,9 +275,6 @@ definitions from `migrations/074_player_game_epa_window.sql`, which is listed in
 `warehouse-manifest.json` only. Do not add it to `production-manifest.json`.
 From the moment that file is on `main` until the release is applied, the drift
 check reports `marts.player_game_epa` as drift.
-
-Remove the stopgap after a released refresh has been measured with nested loops
-on.
 
 ## Transfer portal history
 

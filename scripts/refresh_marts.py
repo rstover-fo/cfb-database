@@ -33,16 +33,6 @@ logger = logging.getLogger(__name__)
 RECEIPT_REFRESH_VIEW = "marts.house_elo_game"
 RECEIPT_REFRESH_INPUT = "analytics.house_elo_game"
 
-# Planner settings one view's own REFRESH needs, as (setting, value) pairs.
-# marts.player_game_epa: Postgres estimates one row out of the play_epa join and
-# puts an unindexed per-game athlete-name aggregate on the inner side of a
-# nested loop, the likely cause of the 2700 s timeouts. Removable once the
-# rewritten 011_player_game_epa.sql has been released and a refresh of it has
-# been measured with nested loops on.
-REFRESH_PLANNER_SETTINGS = {
-    "marts.player_game_epa": (("enable_nestloop", "off"),),
-}
-
 
 def _validate_receipt_refresh_plan(views: tuple[str, ...]) -> None:
     """Keep the first receipt-enforced adapter intentionally narrow."""
@@ -261,18 +251,6 @@ def _analyze_statement(relation: str) -> str:
     return f"ANALYZE {relation}"
 
 
-def _planner_statements(view_name: str) -> list[str]:
-    """SET LOCAL statements for one view's refresh.
-
-    LOCAL ties each setting to the refresh's own transaction (psycopg2 opens one
-    at the first statement), so the commit or rollback that ends the refresh also
-    reverts it and no later view can inherit it.
-    """
-    return [
-        f"SET LOCAL {name} = {value}" for name, value in REFRESH_PLANNER_SETTINGS.get(view_name, ())
-    ]
-
-
 def _external_ancestors(views: list[str]) -> tuple[str, ...]:
     ancestors: set[str] = set()
     for view in views:
@@ -383,14 +361,8 @@ def refresh_view(view_name: str, conn, concurrently: bool, dry_run: bool) -> boo
 
     logger.info(f"{'[DRY RUN] ' if dry_run else ''}Refreshing {view_name}...")
 
-    planner_statements = _planner_statements(view_name)
-
     if dry_run:
-        if planner_statements:
-            for statement in ("BEGIN", *planner_statements, sql, "COMMIT"):
-                print(f"  {statement};")
-        else:
-            print(f"  {sql};")
+        print(f"  {sql};")
         print(f"  {_analyze_statement(view_name)};")
         return True
 
@@ -398,8 +370,6 @@ def refresh_view(view_name: str, conn, concurrently: bool, dry_run: bool) -> boo
         cursor = conn.cursor()
         try:
             start = datetime.now()
-            for statement in planner_statements:
-                cursor.execute(statement)
             cursor.execute(sql)
             conn.commit()
             elapsed = (datetime.now() - start).total_seconds()

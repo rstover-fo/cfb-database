@@ -172,9 +172,22 @@ def test_bye_with_a_scheduled_game_is_held(work):
     assert work.rows() == []
 
 
-def changed(**changes):
+def changed(index=-1, **changes):
+    """A good page with one item changed. Items 0 to 2 are the title, period and team."""
     page = lit_page(1, "ILLINOIS at Purdue")
-    page["text_items"][-1].update(changes)
+    page["text_items"][index].update(changes)
+    return page
+
+
+def with_extra_line():
+    page = lit_page(1, "ILLINOIS at Purdue")
+    page["text_items"].append(item("Updated 9 a.m.", 36.0, 175.0))
+    return page
+
+
+def without_a_column_header():
+    page = lit_page(1, "ILLINOIS at Purdue")
+    page["text_items"] = [row for row in page["text_items"] if row["text"] != "QUESTIONABLE"]
     return page
 
 
@@ -494,6 +507,74 @@ def test_reports_a_week_apart_do_not_hold_each_other(work):
     assert [row[1] for row in work.rows()] == ["Illinois"]
 
 
+BROKEN_PAGES = [
+    (lit_page(1, "ILLINOIS at Purdue", ("7",)), "unreadable_player"),
+    (lit_page(1, "ILLINOIS at Purdue", ()), "blank_column"),
+    (lit_page(1, "ILLINOIS", ("7 Alpha Passer",), (), detail="BYE"), "bye_lists_players"),
+    (
+        lit_page(1, "ILLINOIS at Purdue", ("7 Alpha Passer",), ("7 Alpha Passer",)),
+        "player_listed_twice",
+    ),
+    (lit_page(1, "ILLINOIS at Purdue", ("7 " + "Long" * 20,)), "columns_overlap"),
+    (changed(confidence=0.5), "low_confidence"),
+    (changed(text="N\ufffdne"), "garbled_text"),
+    ({**changed(), "complexity": {"is_garbled": True}}, "garbled_text"),
+    (without_a_column_header(), "no_columns"),
+    (with_extra_line(), "unexpected_heading_lines"),
+    (lit_page(1, "ILLINOIS at Purdue", detail=""), "unexpected_heading_lines"),
+    (lit_page(1, "ILLINOIS at Purdue", detail="BYE"), "unexpected_heading_lines"),
+]
+
+
+@pytest.mark.parametrize("broken_first", [True, False])
+@pytest.mark.parametrize(("page", "reason"), BROKEN_PAGES)
+def test_unreadable_report_of_the_same_game_holds_it(work, page, reason, broken_first):
+    good = work.add("a.pdf", lit_page(1, "ILLINOIS at Purdue"))
+    broken = work.add("b.pdf", page)
+    order = [(broken, reason), (good, "other_report_not_settled")]
+    if not broken_first:
+        order.reverse()
+
+    assert work.run(*[pdf for pdf, _ in order]) == 3
+    assert work.problems() == [problem for _, problem in order]
+    assert work.rows() == []
+
+    skip = ("--fallback", "off", "--skip-page", f"{sha(broken)[:8]}:1")
+    assert work.run(good, broken, options=skip) == 0
+    assert [row[1] for row in work.rows()] == ["Illinois"]
+
+
+def test_unreadable_report_of_another_week_or_team_holds_nothing(work):
+    game = work.add("a.pdf", lit_page(1, "ILLINOIS at Purdue"))
+    week = work.add("b.pdf", lit_page(1, "ILLINOIS at Purdue", ("7",), period="Week 4: Sept. 23"))
+    team = work.add("c.pdf", lit_page(1, "IOWA vs. Michigan State", ("7",)))
+
+    assert work.run(game, week, team) == 3
+    assert work.problems() == ["", "unreadable_player", "unreadable_player"]
+    assert [row[1] for row in work.rows()] == ["Illinois"]
+
+
+GARBLED_TEAM = changed(2, text="ILLINOIS at Purd\ufffde")
+
+
+@pytest.mark.parametrize(
+    ("page", "reason"),
+    [
+        (changed(0, confidence=0.5), "low_confidence"),
+        (changed(1, confidence=0.5), "low_confidence"),
+        (changed(2, confidence=0.5), "low_confidence"),
+        (GARBLED_TEAM, "garbled_text"),
+        ({**GARBLED_TEAM, "complexity": {"is_garbled": True}}, "garbled_text"),
+    ],
+)
+def test_page_with_an_unclean_heading_holds_nothing(work, page, reason):
+    game = work.add("a.pdf", lit_page(1, "ILLINOIS at Purdue"))
+
+    assert work.run(game, work.add("b.pdf", page)) == 3
+    assert work.problems() == ["", reason]
+    assert [row[1] for row in work.rows()] == ["Illinois"]
+
+
 ADJACENT_WEEKS = [
     (("Week 1: Aug. 31-Sept. 4", "2023-09-04"), ("Week 2: Sept. 9", "2023-09-09")),
     (("Week 4: Sept. 23", "2023-09-23"), ("Week 5: Sept. 29-30", "2023-09-29")),
@@ -741,6 +822,66 @@ def test_fallback_reads_a_page_liteparse_could_not(work, monkeypatch):
 
     assert work.run(work.add("week.pdf", {"page": 1, "error": "failed"}), options=()) == 0
     assert work.read(parse.PAGES_FILE)[0]["warnings"] == "first_read:page_error check_by_eye"
+
+
+def test_fallback_recovery_drops_the_failed_identity(work, monkeypatch):
+    use_ollama(monkeypatch, f"{TOP}\n{TABLE}")
+    good = work.add("a.pdf", lit_page(1, "ILLINOIS at Purdue", ("7 Alpha Passer",), ("None",)))
+    recovered = work.add("b.pdf", lit_page(1, "ILLINOIS at Purdue", ("7",)))
+
+    assert work.run(good, recovered, options=()) == 0
+    assert work.problems() == ["", ""]
+    assert work.rows() == [("2023-09-30", "Illinois", "Alpha Passer", "out")]
+
+
+@pytest.mark.parametrize(
+    ("page", "answer"),
+    [
+        # First only LiteParse reads the team, then only the model does.
+        (lit_page(1, "ILLINOIS at Purdue", ("7",)), "Nothing here"),
+        (BAD_PAGE, f"{TOP}\n<table>{HEADER}<tr><td>7</td><td>None</td></tr></table>"),
+    ],
+)
+def test_identity_from_either_failed_read_holds_the_game(work, monkeypatch, page, answer):
+    use_ollama(monkeypatch, answer)
+    good = work.add("a.pdf", lit_page(1, "ILLINOIS at Purdue"))
+
+    assert work.run(good, work.add("b.pdf", page), options=()) == 3
+    assert work.problems()[0] == "other_report_not_settled"
+    assert work.read(parse.PAGES_FILE)[1]["outcome"] == "unreadable"
+    assert work.rows() == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        # A table that breaks while it is read, one that is cut off, and other bad layouts.
+        (f'{TOP}\n<table><tr><td rowspan="2">None</td></tr></table>', "no_columns"),
+        (f"{TOP}\n{TABLE.partition(' Catcher')[0]}", "no_columns"),
+        (f"{TOP}\n{TABLE.replace('OUT', 'PROBABLE')}", "no_columns"),
+        (f"{TOP}\nOUT\nNone", "no_columns"),
+        (f"{TOP}\n{TABLE.replace('Alpha', 'Alph' + chr(0xFFFD))}", "garbled_text"),
+        (f"{TOP}\n{TABLE}\n\ufffd", "garbled_text"),
+        (f"{TOP}\nOUT\n7 Alph\ufffd Passer\nQUESTIONABLE\nNone", "garbled_text"),
+    ],
+)
+def test_broken_answer_with_a_clean_heading_holds_the_game(work, monkeypatch, answer, reason):
+    use_ollama(monkeypatch, answer)
+    good = work.add("a.pdf", lit_page(1, "ILLINOIS at Purdue"))
+
+    assert work.run(good, work.add("b.pdf", BAD_PAGE), options=()) == 3
+    assert work.problems() == ["other_report_not_settled", f"no_columns ocria-1:{reason}"]
+    assert work.rows() == []
+
+
+def test_broken_answer_with_a_garbled_heading_holds_nothing(work, monkeypatch):
+    heading = TOP.replace("at Purdue", "at Purd\ufffde")
+    use_ollama(monkeypatch, f"{heading}\n{TABLE.partition(' Catcher')[0]}")
+    good = work.add("a.pdf", lit_page(1, "ILLINOIS at Purdue"))
+
+    assert work.run(good, work.add("b.pdf", BAD_PAGE), options=()) == 3
+    assert work.problems() == ["", "no_columns ocria-1:no_columns"]
+    assert [row[1] for row in work.rows()] == ["Illinois"]
 
 
 def test_long_documents_skip_the_fallback(work, monkeypatch):

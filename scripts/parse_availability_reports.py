@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import csv
 import hashlib
 import json
@@ -34,10 +35,11 @@ import sys
 import tempfile
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from html.parser import HTMLParser
+from itertools import chain
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -80,6 +82,7 @@ BIG_TEN_TEAMS = (
 TEAM_NAMES = {normalize_name(team): team for team in BIG_TEN_TEAMS}
 
 TITLE = "big ten football availability report"
+HEADING_LINES = 3  # title, period and team
 COLUMNS = ("OUT", "QUESTIONABLE")
 STATUSES = {"OUT": "out", "QUESTIONABLE": "questionable"}
 MONTHS = {"aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12, "jan": 1}
@@ -146,6 +149,8 @@ class RunError(RuntimeError):
 class PageError(ValueError):
     """The page breaks a rule. The message is the reason code."""
 
+    heading: Sequence[str] = ()  # the page's top lines, if they were read cleanly
+
 
 class Player(NamedTuple):
     jersey: int
@@ -184,6 +189,7 @@ class Page:
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     report: Report | None = None
+    identities: list[Report] = field(default_factory=list)  # from reads that failed later on
     game_date: date | None = None
     date_source: str = ""
     quarterbacks: tuple[tuple[str, str], ...] = ()
@@ -268,16 +274,10 @@ def layout_from_items(page: dict) -> Layout:
         isinstance(complexity, dict) and isinstance(items, list) and all(map(_is_text_item, items))
     ):
         raise PageError("bad_text_items")
-    if complexity.get("is_garbled"):
-        raise PageError("garbled_text")
-
     rows: list[list[dict]] = []
     for item in sorted(items, key=lambda item: item["y"]):
         if not item["text"].strip():
             continue
-        confidence = item.get("confidence")
-        if confidence is not None and confidence < MIN_CONFIDENCE:
-            raise PageError("low_confidence")
         if rows and item["y"] - rows[-1][0]["y"] <= ROW_TOLERANCE:
             rows[-1].append(item)
         else:
@@ -285,6 +285,38 @@ def layout_from_items(page: dict) -> Layout:
     for row in rows:
         row.sort(key=lambda item: item["x"])
 
+    try:
+        if complexity.get("is_garbled"):
+            raise PageError("garbled_text")
+        return _layout_from_rows(rows)
+    except PageError as error:
+        error.heading = _heading_from_rows(rows)
+        raise
+
+
+def _is_confident(item: dict) -> bool:
+    confidence = item.get("confidence")
+    return confidence is None or confidence >= MIN_CONFIDENCE
+
+
+def _row_text(row: list[dict]) -> str:
+    return clean(" ".join(item["text"] for item in row))
+
+
+def _heading_from_rows(rows: list[list[dict]]) -> tuple[str, ...]:
+    """The top lines of a page that failed, or nothing if any was not read cleanly."""
+    top = rows[:HEADING_LINES]
+    if not all(map(_is_confident, chain.from_iterable(top))):
+        return ()
+    try:
+        return tuple(map(_row_text, top))
+    except PageError:
+        return ()
+
+
+def _layout_from_rows(rows: list[list[dict]]) -> Layout:
+    if not all(map(_is_confident, chain.from_iterable(rows))):
+        raise PageError("low_confidence")
     headers = [
         index
         for index, row in enumerate(rows)
@@ -306,8 +338,7 @@ def layout_from_items(page: dict) -> Layout:
         for name, texts in cells.items():
             if texts:
                 columns[name].append(clean(" ".join(texts)))
-    top = [clean(" ".join(item["text"] for item in row)) for row in rows[:header]]
-    return Layout(top, columns)
+    return Layout([_row_text(row) for row in rows[:header]], columns)
 
 
 class _TableReader(HTMLParser):
@@ -397,8 +428,27 @@ def _markdown_lines(text: str) -> list[str]:
 def layout_from_markdown(text: str) -> Layout:
     """Read OCRia-1's answer: one table, or an OUT list followed by a QUESTIONABLE list."""
     reader = _TableReader()
-    reader.feed(text)
-    reader.close()
+    try:
+        reader.feed(text)
+        reader.close()
+        return _layout_from_reader(reader)
+    except PageError as error:
+        error.heading = _heading_from_markdown(reader.before)
+        raise
+
+
+def _heading_from_markdown(text: str) -> list[str]:
+    """The top lines of an answer that failed, up to the first line that is not clean."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        try:
+            lines += _markdown_lines(line)
+        except PageError:
+            break
+    return lines[:HEADING_LINES]
+
+
+def _layout_from_reader(reader: _TableReader) -> Layout:
     top = _markdown_lines(reader.before)
     if reader.tables == 0:
         names = [line.upper() for line in top]
@@ -477,31 +527,40 @@ def read_players(layout: Layout) -> tuple[Player, ...]:
     return tuple(players)
 
 
-def read_report(layout: Layout, season: int) -> Report:
-    """Apply every page rule, or raise PageError."""
-    top = layout.top
+def read_heading(top: Sequence[str], season: int) -> Report:
+    """Who a page is about and when, from its top lines, or PageError."""
     if not top or top[0].casefold() != TITLE:
         raise PageError("no_report_title")
     if len(top) < 2:
         raise PageError("no_report_dates")
     label, start, end = read_period(top[1], season)
 
-    if len(top) < 3:
+    if len(top) < HEADING_LINES:
         raise PageError("no_team_heading")
     heading = HEADING_RE.fullmatch(top[2])
     team = TEAM_NAMES.get(normalize_name(heading["team"] if heading else top[2]))
     if team is None:
         raise PageError("no_team_heading")
     opponent = heading["opponent"].strip() if heading else None
-    is_bye = [line.upper() for line in top[3:]] == ["BYE"]
-    if len(top) != 4 or is_bye != (opponent is None):
-        raise PageError("unexpected_heading_lines")
+    return Report(label, start, end, team, opponent, ())
 
-    if is_bye:
+
+def read_report(layout: Layout, season: int) -> Report:
+    """Apply every page rule, or raise PageError."""
+    top = layout.top
+    try:
+        report = read_heading(top, season)
+        is_bye = [line.upper() for line in top[HEADING_LINES:]] == ["BYE"]
+        if len(top) != 4 or is_bye != (report.opponent is None):
+            raise PageError("unexpected_heading_lines")
+        if not is_bye:
+            return replace(report, players=read_players(layout))
         if any(layout.columns.values()):
             raise PageError("bye_lists_players")
-        return Report(label, start, end, team, None, ())
-    return Report(label, start, end, team, opponent, read_players(layout))
+        return report
+    except PageError as error:
+        error.heading = top
+        raise
 
 
 # --- Tools --------------------------------------------------------------------------------
@@ -786,6 +845,12 @@ def find_quarterbacks(
 # --- Pages to rows ------------------------------------------------------------------------
 
 
+def _keep_identity(page: Page, heading: Sequence[str], season: int) -> None:
+    """Remember who a failed read was about, if its heading says so."""
+    with contextlib.suppress(PageError):
+        page.identities.append(read_heading(heading, season))
+
+
 def read_pdf(
     pdf: Path,
     sha256: str,
@@ -813,6 +878,7 @@ def read_pdf(
             page.report = read_report(layout, season)
         except PageError as error:
             page.problems.append(str(error))
+            _keep_identity(page, error.heading, season)
             if not use_fallback or not fallback.available():
                 continue
             page.engine = "ocria-1"
@@ -820,8 +886,10 @@ def read_pdf(
                 page.report = read_report(layout_from_markdown(fallback.read(pdf, number)), season)
             except PageError as second:
                 page.problems.append(f"ocria-1:{second}")
+                _keep_identity(page, second.heading, season)
                 continue
             page.problems.clear()
+            page.identities.clear()
             page.warnings += [f"first_read:{error}", "check_by_eye"]
         page.outcome = READ if page.report.opponent else BYE
     return pages
@@ -879,16 +947,23 @@ def reconcile(pages: list[Page]) -> list[tuple[str, str, str, str]]:
         for page in pages
         if page.outcome == BYE or (page.outcome == READ and not page.game_date)
     ]
+    # Pages whose team and period were read, but not the rest. A later good read replaces them.
+    unread = [
+        identity for page in pages if page.outcome == UNREADABLE for identity in page.identities
+    ]
     rows = []
     for (game_date, team), group in sorted(games.items()):
+        dated = [page.report for page in group]
         others = [
             page
             for page in undated
-            if page.report.team == team
-            and same_period(page.report, game_date, [dated.report for dated in group])
+            if page.report.team == team and same_period(page.report, game_date, dated)
         ]
         byes = [page for page in others if page.outcome == BYE]
-        if any(page.problems for page in group) or len(byes) < len(others):
+        unsettled = len(byes) < len(others) or any(
+            report.team == team and same_period(report, game_date, dated) for report in unread
+        )
+        if unsettled or any(page.problems for page in group):
             problem = "other_report_not_settled"
         elif byes or len({page.quarterbacks for page in group}) > 1:
             problem = "reports_disagree"

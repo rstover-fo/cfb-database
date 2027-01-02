@@ -189,7 +189,8 @@ A team's game is written completely or not at all. Exit code 3 means that some p
   or older page with `--skip-page <first 8 characters of sha256>:<page>`.
 - `game_not_in_schedule`: check the season, and the opponent's spelling in `schedule.csv`.
 - A reason for an unreadable page: read that page yourself. An unreadable page also holds back the page
-  before it, because a long list could continue there. `--skip-page` releases that page.
+  before it, because a long list could continue there. If its heading was read cleanly (period and
+  team), it also holds back that team's game in the other reports. `--skip-page` releases both.
 
 Teams on a bye are recorded in `pages.csv` but get no row, because there is no game to compare.
 

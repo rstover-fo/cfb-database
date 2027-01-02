@@ -24,6 +24,7 @@ import yaml
 from scripts import (
     backtest_preseason,
     calibrate_live_wp,
+    committee_model,
     screen_preseason_features,
     screen_week_features,
     tune_params,
@@ -31,6 +32,7 @@ from scripts import (
 from scripts import research_registry as registry
 from scripts.research_registry import (
     CLAIM_ENV,
+    COMMITTEE_FLOOR,
     REGISTRY_PATH,
     REPO_ROOT,
     NotAuthorized,
@@ -494,7 +496,7 @@ def test_looser_pass_marks_fail(root, mark, message):
     refused(root, registration(pass_mark=mark), message)
 
 
-@pytest.mark.parametrize("runner", sorted(registry.RUNNERS - {registry.WALK_FORWARD}))
+@pytest.mark.parametrize("runner", sorted(registry.SCREEN_RUNNERS))
 def test_a_screen_pass_mark_names_only_reported_metrics(root, runner):
     mark = screen_mark()
     mark["rules"] += rules([("sign_stable_seasons", ">=", 8)])
@@ -604,6 +606,153 @@ def test_a_registered_feature_cannot_be_relabelled(root):
     add(root, registration(), result())
     entry = walk("rest_days_diff", concepts=["schedule"], follows="H-0001")
     refused(root, entry, "is a feature")
+
+
+# --- The committee runner ---------------------------------------------------
+
+
+def committee_mark(min_n: int = 8, extra=(), **values) -> dict:
+    floor = [(metric, op, values.get(metric, limit)) for metric, op, limit in COMMITTEE_FLOOR]
+    return {"min_n": min_n, "rules": rules([*floor, *extra])}
+
+
+def committee_entry(name: str = "committee_idea", **changes) -> dict:
+    defaults = {
+        "kind": "model",
+        "runner": "committee",
+        "concepts": ["playoff-selection"],
+        "pass_mark": committee_mark(),
+    }
+    return registration(name, **(defaults | changes))
+
+
+def committee_result(n: int = 8, **values) -> dict:
+    defaults = {
+        "top12_overlap_mean": 10.5,
+        "top12_overlap_delta": 0.5,
+        "rank_error_mean": 2.5,
+        "rank_error_delta": -0.4,
+        "top4_overlap_mean": 3.25,
+        "top12_brier": 0.03,
+    }
+    return result(measurements=[{"unit": "candidate_model", "n": n, "values": defaults | values}])
+
+
+@pytest.mark.parametrize(
+    ("entry", "verdict"),
+    [
+        (committee_result(), "PASS"),
+        (committee_result(top12_overlap_mean=10.0, top12_overlap_delta=0.0), "PASS"),
+        (committee_result(top12_overlap_mean=9.9), "FAIL"),
+        (committee_result(top12_overlap_delta=-0.1), "FAIL"),
+        (committee_result(rank_error_delta=0.0), "FAIL"),
+        (committee_result(n=7), "UNTESTABLE"),
+    ],
+    ids=["above", "at_floor", "overlap", "overlap_delta", "rank_error", "too_few_seasons"],
+)
+def test_a_committee_result_is_judged_by_season(root, entry, verdict):
+    _, record = add(root, committee_entry(), entry)
+    assert record["body"]["verdict"] == verdict
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"pass_mark": committee_mark(min_n=7)}, "min_n must be 8 or more"),
+        ({"pass_mark": committee_mark(top12_overlap_mean=9.0)}, "looser than"),
+        ({"pass_mark": committee_mark(extra=[("margin_mae_delta", "<", 0.0)])}, "reports only"),
+        ({"pass_mark": screen_mark()}, "must include top12_overlap_mean"),
+        ({"kind": "parameter"}, "needs kind model"),
+        ({"holdout_pass_mark": adoption_mark()}, "committee test cannot set holdout_pass_mark"),
+        ({"seasons": {"from": 2014, "to": 2026}}, "holdout"),
+        ({"follows": "H-0001"}, "only a walk-forward test can follow"),
+    ],
+    ids=["min_n", "looser", "metric", "screen_mark", "kind", "holdout_mark", "2026", "follows"],
+)
+def test_malformed_committee_registrations_fail(root, changes, message):
+    refused(root, committee_entry(**changes), message)
+
+
+def test_a_known_feature_cannot_become_a_committee_model(root):
+    entry = committee_entry(
+        "off_field_pos",
+        reopens=["P-0003"],
+        reopen_basis="new_data",
+        reopen_reason="The inputs were rebuilt after that screen, so its numbers no longer apply "
+        "to this column.",
+    )
+    refused(root, entry, "is a feature")
+
+
+def test_a_committee_pass_opens_nothing(root):
+    add(root, committee_entry(), committee_result())
+    refused(root, unlock(), "no walk-forward PASS")
+    feature = {"name": "committee_idea", "kind": "feature", "concepts": ["schedule"]}
+    refused(root, walk(**feature, follows="H-0001"), "not a registered screen")
+
+
+@pytest.mark.parametrize("metric", registry.COMMITTEE_METRICS)
+def test_a_null_committee_metric_cannot_hide_a_failure(root, metric):
+    add(root, committee_entry())
+    failing = {"rank_error_delta": 0.1, metric: None}
+    refused(root, committee_result(**failing), "cannot be null")
+
+
+@pytest.mark.parametrize("metric", registry.COMMITTEE_METRICS)
+@pytest.mark.parametrize("n", [8, 7], ids=["enough", "too_few"])
+def test_a_committee_test_reports_all_six_metrics(root, metric, n):
+    add(root, committee_entry())
+    incomplete = committee_result(n=n)
+    del incomplete["body"]["measurements"][0]["values"][metric]
+    refused(root, incomplete, f"does not report {metric}")
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ({"top12_overlap_mean": 12.5}, "top12_overlap_mean must be between"),
+        ({"top12_overlap_mean": -1.0}, "top12_overlap_mean must be between"),
+        ({"top12_overlap_delta": 12.5}, "top12_overlap_delta must be between"),
+        ({"top12_overlap_delta": -12.5}, "top12_overlap_delta must be between"),
+        ({"top4_overlap_mean": 4.5}, "top4_overlap_mean must be between"),
+        ({"top4_overlap_mean": -0.5}, "top4_overlap_mean must be between"),
+        ({"rank_error_mean": -0.1}, "rank_error_mean must be at least"),
+        ({"top12_brier": 1.1}, "top12_brier must be between"),
+        ({"top12_brier": -0.1}, "top12_brier must be between"),
+        ({"top12_overlap_delta": 11.0}, "baseline top12 overlap"),
+        ({"top12_overlap_delta": -2.0}, "baseline top12 overlap"),
+        ({"rank_error_delta": 2.6}, "baseline rank error"),
+    ],
+    ids=[
+        "overlap_high",
+        "overlap_low",
+        "delta_high",
+        "delta_low",
+        "top4_high",
+        "top4_low",
+        "error_negative",
+        "brier_high",
+        "brier_low",
+        "baseline_below_0",
+        "baseline_above_12",
+        "baseline_error_negative",
+    ],
+)
+@pytest.mark.parametrize("n", [8, 7], ids=["enough", "too_few"])
+def test_impossible_committee_numbers_are_refused(root, values, message, n):
+    add(root, committee_entry())
+    refused(root, committee_result(n=n, **values), message)
+
+
+def test_an_untestable_committee_test_needs_no_measurements(root):
+    _, record = add(root, committee_entry(), result(outcome="untestable", measurements=[]))
+    assert record["body"]["verdict"] == "UNTESTABLE"
+
+
+def test_other_runners_still_need_400(root):
+    small = adoption_mark() | {"min_n": 8}
+    refused(root, walk(pass_mark=small), "min_n must be 400 or more")
+    refused(root, registration(pass_mark=mark_with(min_n=8)), "min_n must be 400 or more")
 
 
 # --- Results ----------------------------------------------------------------
@@ -1355,6 +1504,7 @@ runpy.run_path(str(script), run_name="__main__")
         tune_params,
         backtest_preseason,
         calibrate_live_wp,
+        committee_model,
     ],
 )
 def test_a_script_starts_without_an_installed_project(tmp_path, module):
@@ -1414,6 +1564,10 @@ def test_experiment_workflow_wiring():
     screens = [script for script in scripts if "scripts/screen_" in script]
     assert len(screens) == 3
     assert all('--hypothesis "$HYPOTHESIS"' in script for script in screens)
+    (committee,) = [script for script in scripts if "scripts/committee_model.py" in script]
+    assert '--hypothesis "$HYPOTHESIS"' in committee
+    options = experiments[True]["workflow_dispatch"]["inputs"]["task"]["options"]
+    assert registry.RUNNERS - {registry.WALK_FORWARD} <= set(options)
     assert not any(re.search(r"\$\{\{\s*inputs", script) for script in scripts)
 
 

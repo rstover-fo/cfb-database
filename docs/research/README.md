@@ -45,6 +45,7 @@ The next test can't start until that result is merged.
 | `screen-v2` | Weekly feature, controlling for the model's own margin | Same |
 | `screen-preseason` | Preseason feature, controlling for prior SP+ and recruiting | Same |
 | `walk-forward` | A change to the model itself | `margin_mae_delta < 0`, `brier_delta <= 0`, `ats_hit_rate_delta >= 0` |
+| `committee` | The playoff committee ranking model | `top12_overlap_mean >= 10`, `top12_overlap_delta >= 0`, `rank_error_delta < 0` |
 
 Deltas are candidate minus baseline. A feature must pass a screen before it can be
 registered for `walk-forward`.
@@ -55,6 +56,11 @@ reviewer, because the script has no earlier record to compare it with.
 
 A screen's pass mark may use only the metrics a screen reports: `partial_r`,
 `abs_partial_r`, `p_value` and `bh_q`.
+
+A `committee` test counts held-out seasons, so its `min_n` floor is 8 instead of 400. It needs
+`kind: model`, cannot set `holdout_pass_mark`, and cannot open the 2026 holdout. Before running
+one, check that every season is ready: see the
+[study](../plans/2027-01-01-playoff-committee-study.md).
 
 **There is no walk-forward task in the workflow yet.** You can register the test, but
 it can't run until someone adds one.
@@ -69,6 +75,8 @@ it can't run until someone adds one.
 | `were already registered in the last 7 days` | The limit is three a week. Wait |
 | `is looser than` | Tighten the pass mark |
 | `a screen reports only` | Remove that rule |
+| `a committee test reports only` | Use the metrics in `COMMITTEE_METRICS` |
+| `a committee test needs kind model` | Set `kind` to `model` |
 | `is a feature: use kind feature` | Screen it first, then follow the screen |
 | `past_verdict only loads the starting history` | Record missed history as a `note` |
 | `cannot be withdrawn` | The test was started. Record what happened, or `error` |

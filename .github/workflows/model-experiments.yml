@@ -32,9 +32,10 @@ on:
           - screen            # weekly features; controls = Elo and adjusted EPA
           - screen-v2         # weekly features; control = frozen model margin
           - screen-preseason  # preseason features; controls = prior SP+ and recruiting
+          - committee         # playoff committee ranking model, held out by season
           - backfill          # full features.team_week rebuild (2015+)
       hypothesis:
-        description: "Registered hypothesis, such as H-0001. Required for every screen"
+        description: "Registered hypothesis, such as H-0001. Required for every screen and committee test"
         required: false
         type: string
 
@@ -145,6 +146,14 @@ jobs:
         if: inputs.task == 'screen-preseason'
         run: >-
           python scripts/screen_preseason_features.py --hypothesis "$HYPOTHESIS"
+          --from "$FROM_SEASON" --to "$TO_SEASON"
+
+      - name: Test the playoff committee model (read-only)
+        if: inputs.task == 'committee'
+        env:
+          WAREHOUSE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: >-
+          python scripts/committee_model.py evaluate --hypothesis "$HYPOTHESIS"
           --from "$FROM_SEASON" --to "$TO_SEASON"
 
       - name: Full feature substrate rebuild

@@ -90,6 +90,7 @@ CONCEPTS = {
     "penalties",
     "play-calling",
     "player-value",
+    "playoff-selection",
     "portal",
     "quarterback",
     "ratings-parameters",
@@ -106,11 +107,22 @@ CONCEPTS = {
 }
 KINDS = {"feature", "parameter", "calibration", "model"}
 WALK_FORWARD = "walk-forward"
-RUNNERS = {"screen", "screen-v2", "screen-preseason", WALK_FORWARD}
+COMMITTEE = "committee"
+SCREEN_RUNNERS = {"screen", "screen-v2", "screen-preseason"}
+RUNNERS = SCREEN_RUNNERS | {WALK_FORWARD, COMMITTEE}
 REOPEN_BASES = {"design_flaw", "new_data", "new_frame_or_controls"}
 MODEL_UNIT = "candidate_model"
 # What the three screen runners report, and the past-verdict scopes that name a feature.
 SCREEN_METRICS = ("partial_r", "abs_partial_r", "p_value", "bh_q")
+# What scripts/committee_model.py reports.
+COMMITTEE_METRICS = (
+    "top12_overlap_mean",
+    "top12_overlap_delta",
+    "rank_error_mean",
+    "rank_error_delta",
+    "top4_overlap_mean",
+    "top12_brier",
+)
 FEATURE_SCOPES = {"fitted_v1 feature", "fitted_v1 preseason feature"}
 OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 
@@ -121,6 +133,14 @@ ADOPTION_FLOOR = (
     ("brier_delta", "<=", 0.0),
     ("ats_hit_rate_delta", ">=", 0.0),
 )
+COMMITTEE_FLOOR = (
+    ("top12_overlap_mean", ">=", 10.0),
+    ("top12_overlap_delta", ">=", 0.0),
+    ("rank_error_delta", "<", 0.0),
+)
+# Smallest sample: games or team-seasons, but held-out seasons for the committee model.
+MIN_N = 400
+COMMITTEE_MIN_N = 8
 
 PASS, FAIL, UNTESTABLE = "PASS", "FAIL", "UNTESTABLE"
 OUTCOME_VERDICTS = {"untestable": UNTESTABLE, "error": "ERROR", "withdrawn": "WITHDRAWN"}
@@ -221,12 +241,19 @@ def _timestamp(value: Any) -> datetime:
 
 
 def _floor(runner: str, evaluation: str = "development"):
-    return ADOPTION_FLOOR if runner == WALK_FORWARD or evaluation == "holdout" else SCREEN_FLOOR
+    if runner == WALK_FORWARD or evaluation == "holdout":
+        return ADOPTION_FLOOR
+    return COMMITTEE_FLOOR if runner == COMMITTEE else SCREEN_FLOOR
 
 
-def _check_pass_mark(mark: Any, floor: Sequence[tuple[str, str, float]], where: str) -> None:
+def _check_pass_mark(
+    mark: Any, floor: Sequence[tuple[str, str, float]], where: str, min_n: int = MIN_N
+) -> None:
     _fields(mark, ("min_n", "rules"), where)
-    _require(_integer(mark["min_n"]) and mark["min_n"] >= 400, f"{where}.min_n must be 400 or more")
+    _require(
+        _integer(mark["min_n"]) and mark["min_n"] >= min_n,
+        f"{where}.min_n must be {min_n} or more",
+    )
     _require(isinstance(mark["rules"], list) and mark["rules"], f"{where}.rules must be a list")
     rules: dict[str, tuple[str, float]] = {}
     for rule in mark["rules"]:
@@ -306,7 +333,7 @@ def _passed_screen(state: State, follows: str, names: set[str]) -> set[str]:
     _require(
         parent is not None
         and parent["type"] == "registration"
-        and parent["body"]["runner"] != WALK_FORWARD,
+        and parent["body"]["runner"] in SCREEN_RUNNERS,
         f"follows {follows!r} is not a registered screen",
     )
     result = state.results.get((follows, "development"))
@@ -349,7 +376,10 @@ def _check_registration(state: State, record: dict) -> None:
     _require(body["kind"] in KINDS, f"unknown kind {body['kind']!r}")
     _require(body["runner"] in RUNNERS, f"unknown runner {body['runner']!r}")
     walk_forward = body["runner"] == WALK_FORWARD
-    _require(walk_forward or body["kind"] == "feature", "only features are screened")
+    committee = body["runner"] == COMMITTEE
+    screen = body["runner"] in SCREEN_RUNNERS
+    _require(not screen or body["kind"] == "feature", "only features are screened")
+    _require(not committee or body["kind"] == "model", "a committee test needs kind model")
 
     candidates = body["candidates"]
     _require(
@@ -373,17 +403,18 @@ def _check_registration(state: State, record: dict) -> None:
         f"{HOLDOUT_SEASON} is the holdout",
     )
 
-    _check_pass_mark(body["pass_mark"], _floor(body["runner"]), "pass_mark")
+    min_n = COMMITTEE_MIN_N if committee else MIN_N
+    _check_pass_mark(body["pass_mark"], _floor(body["runner"]), "pass_mark", min_n)
     if walk_forward:
         _check_pass_mark(body["holdout_pass_mark"], ADOPTION_FLOOR, "holdout_pass_mark")
     else:
-        _require(body["holdout_pass_mark"] is None, "a screen cannot set holdout_pass_mark")
-        unreported = sorted(
-            {rule["metric"] for rule in body["pass_mark"]["rules"]} - set(SCREEN_METRICS)
-        )
+        test = "a screen" if screen else "a committee test"
+        metrics = SCREEN_METRICS if screen else COMMITTEE_METRICS
+        _require(body["holdout_pass_mark"] is None, f"{test} cannot set holdout_pass_mark")
+        unreported = sorted({rule["metric"] for rule in body["pass_mark"]["rules"]} - set(metrics))
         _require(
             not unreported,
-            f"pass_mark: a screen reports only {list(SCREEN_METRICS)}; remove {unreported}",
+            f"pass_mark: {test} reports only {list(metrics)}; remove {unreported}",
         )
 
     answered: set[str] = set()
@@ -394,7 +425,7 @@ def _check_registration(state: State, record: dict) -> None:
         body["follows"] is not None or not (walk_forward and body["kind"] == "feature"),
         "a feature needs a screen that passed: set follows",
     )
-    if walk_forward and body["kind"] != "feature":
+    if not screen and body["kind"] != "feature":
         relabelled = sorted(name for name in names if _known_feature(state, name))
         _require(
             not relabelled,
@@ -473,6 +504,30 @@ def _check_screen_values(unit: str, values: Mapping) -> None:
         )
 
 
+def _check_committee_values(unit: str, values: Mapping) -> None:
+    """Refuse committee numbers that no walk-forward could have produced."""
+
+    def bound(name: str, value: float | None, low: float, high: float = math.inf) -> None:
+        # The tolerance covers rounding in the derived baselines.
+        limits = f"at least {low}" if high == math.inf else f"between {low} and {high}"
+        _require(
+            value is None or low - 1e-9 <= value <= high + 1e-9,
+            f"{unit}: {name} must be {limits}",
+        )
+
+    hits, hits_delta = values["top12_overlap_mean"], values["top12_overlap_delta"]
+    error, error_delta = values["rank_error_mean"], values["rank_error_delta"]
+    bound("top12_overlap_mean", hits, 0, 12)
+    bound("top12_overlap_delta", hits_delta, -12, 12)
+    bound("top4_overlap_mean", values["top4_overlap_mean"], 0, 4)
+    bound("rank_error_mean", error, 0)
+    bound("top12_brier", values["top12_brier"], 0, 1)
+    if hits is not None and hits_delta is not None:
+        bound("baseline top12 overlap (mean - delta)", hits - hits_delta, 0, 12)
+    if error is not None and error_delta is not None:
+        bound("baseline rank error (mean - delta)", error - error_delta, 0)
+
+
 def judge(registration: Mapping, evaluation: str, outcome: str, measurements: Any) -> dict:
     """Verdicts for a result, computed from the registered pass mark."""
     if outcome != "measured":
@@ -483,7 +538,10 @@ def judge(registration: Mapping, evaluation: str, outcome: str, measurements: An
     holdout = evaluation == "holdout"
     mark = registration["holdout_pass_mark" if holdout else "pass_mark"]
     _require(mark is not None, "this hypothesis registered no holdout pass mark")
-    screen = registration["runner"] != WALK_FORWARD
+    screen = registration["runner"] in SCREEN_RUNNERS
+    committee = registration["runner"] == COMMITTEE
+    # Metrics these runners always report, whatever the pass mark names.
+    required = SCREEN_METRICS if screen else COMMITTEE_METRICS if committee else ()
     if not screen:
         expected = {MODEL_UNIT}
     else:
@@ -501,15 +559,17 @@ def judge(registration: Mapping, evaluation: str, outcome: str, measurements: An
             f"{unit}: values must be numbers or null",
         )
         reported = [rule["metric"] for rule in mark["rules"]]
-        for metric in [*reported, *(SCREEN_METRICS if screen else ())]:
+        for metric in [*reported, *required]:
             _require(metric in values, f"{unit} does not report {metric}")
+        # With a large enough sample these runners always have every number. A null
+        # there would turn a failure into UNTESTABLE and keep the concept open.
+        if n >= mark["min_n"]:
+            empty = [metric for metric in required if values[metric] is None]
+            _require(not empty, f"{unit}: n={n} is enough to measure; {empty} cannot be null")
         if screen:
-            # A screen with enough rows always has all four numbers. A null there
-            # would turn a failure into UNTESTABLE and keep the concept open.
-            if n >= mark["min_n"]:
-                empty = [metric for metric in SCREEN_METRICS if values[metric] is None]
-                _require(not empty, f"{unit}: n={n} is enough to measure; {empty} cannot be null")
             _check_screen_values(unit, values)
+        elif committee:
+            _check_committee_values(unit, values)
         tested = [(values[r["metric"]], r["op"], r["value"]) for r in mark["rules"]]
         if n < mark["min_n"] or any(value is None for value, _, _ in tested):
             units[unit] = UNTESTABLE
@@ -1047,7 +1107,8 @@ def describe(state: State, record: Mapping) -> str:
     elif kind == "registration":
         result = state.results.get((record["id"], "development"))
         status = result["verdict"] if result else "OPEN"
-        # A walk-forward unit is the whole model, so its candidates get no verdict of their own.
+        # A walk-forward or committee unit is the whole model, so its candidates get no verdict of
+        # their own.
         units = result["units"] if result else {}
         names = ", ".join(
             f"{name}={units[name]}" if name in units else name

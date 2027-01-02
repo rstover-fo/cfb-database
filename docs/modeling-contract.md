@@ -54,6 +54,11 @@ Rules:
 Screens use a floor of 0.08 for absolute partial correlation and 0.10 for the
 Benjamini-Hochberg q-value, across all candidates in the registration.
 
+Tests of the playoff committee model are counted in held-out seasons, not games. Their floor is
+eight held-out seasons, at least 10 of the committee's top 12 on average, no fewer than the better
+of two simple rankings (Elo, and record then Elo), and a lower rank error than both. They cannot
+use the 2026 holdout.
+
 ## The 2026 holdout
 
 The 2026 season is held back to check ideas that already passed on earlier seasons.

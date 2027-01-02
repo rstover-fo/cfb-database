@@ -1,12 +1,12 @@
 # Forecast arena: private dry run
 
 Agents, the three house models, CFBD and the betting market forecast the same games.
-Every entry locks 60 minutes before kickoff and is scored the same way.
+Every entry locks 60 minutes before kickoff and is scored the same way. The lock stays
+at 60 minutes before kickoff, including for 2027.
 
-The dry run covers the remaining 2026 playoff games. It should settle three things:
+The dry run covers the remaining 2026 playoff games. It should settle two things:
 
 - whether the entry format works;
-- whether 60 minutes is the right lock;
 - what one forecast costs. A season is about 900 FBS games per agent, so multiply the
   cost per forecast by 900.
 
@@ -27,6 +27,10 @@ It cannot show who forecasts better. There are too few games.
   ```
   Fill in the template before you run `append`. As `evidence`, name the contest and a
   fingerprint. Do not paste the private numbers.
+- **2027 scores have their own limit.** See
+  [Weekly 2027 accuracy](../modeling-contract.md#weekly-2027-accuracy).
+- **The dry run's test agent may see the betting line.** As for any agent, its prompt
+  and tool list are part of its identity (see [step 3](#run-it)).
 - **Keep the file private.** It holds CFBD and sportsbook numbers. `.arena/` is ignored
   by git.
 - **Never edit the file by hand.** Each line holds the hash of the line before it.
@@ -65,7 +69,8 @@ limit".
 6. **Publish a fingerprint after the lock and before kickoff.** By then every forecast
    that can count for that game is in the file, and `check` fails if a later record is dated before the
    fingerprint. Save the line, then put a copy somewhere you cannot quietly edit later,
-   such as an email to someone else.
+   such as an email to someone else. The 2027 season has
+   [its own place](#fingerprints-for-2027).
    ```bash
    .venv/bin/python scripts/forecast_arena.py fingerprint | tee -a ~/arena-fingerprints.jsonl
    ```
@@ -112,6 +117,23 @@ covers them.
 It proves when an entry was made only if it was published before kickoff somewhere other
 people trust. The times inside the file come from this computer's clock. Entries added
 after the last published fingerprint are not protected.
+
+## Fingerprints for 2027
+
+For the 2027 season, publish fingerprints as comments on one pinned GitHub issue titled
+exactly `Forecast arena fingerprints 2027`. **The issue has not been created yet.**
+
+1. Once, before the season, create the issue and pin it.
+2. For each kickoff, after the lock, take the fingerprint from the 2027 arena file:
+   ```bash
+   .venv/bin/python scripts/forecast_arena.py --file PATH fingerprint
+   ```
+   Replace `PATH` with that file. Without `--file`, the command reads the 2026 dry-run
+   file, `.arena/cfp-2026-dry-run.jsonl`.
+3. Post the line it prints as a comment on the issue, before kickoff. Do not edit or
+   delete the comment afterward.
+
+Post only the fingerprint line. The arena file stays private.
 
 ## Limits
 

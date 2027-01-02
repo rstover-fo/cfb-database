@@ -97,6 +97,13 @@ gets one result. Afterward 2026 is an ordinary past season, and the next holdout
 **If you see 2026 results while working on a model,** record an `exposure`. Looking is
 not a violation; hiding it is.
 
+## Weekly 2027 accuracy
+
+Weekly 2027 accuracy may be published, but those scores can't be used to choose features,
+tune or calibrate until the 2027 holdout opens. If you see them while building a model,
+record an `exposure` with `season` set to 2027 in the
+[hypothesis registry](research/README.md) (`scripts/research_registry.py`).
+
 ## Feature-vector compatibility
 
 The ordered production feature list is a persistence contract. Adding,

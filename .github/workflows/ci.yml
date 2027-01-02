@@ -161,3 +161,8 @@ jobs:
         env:
           F06_TEST_DB_URL: postgresql://postgres:f06-disposable-ci@127.0.0.1:5432/postgres
           F06_REQUIRE_DB: "1"
+      - name: Game twins SQL
+        run: .venv/bin/python -m pytest tests/test_game_twins_sql.py -q --tb=short
+        env:
+          F06_TEST_DB_URL: postgresql://postgres:f06-disposable-ci@127.0.0.1:5432/postgres
+          F06_REQUIRE_DB: "1"

@@ -60,3 +60,6 @@ logs/
 
 # Private forecast arena entries (licensed CFBD and sportsbook numbers)
 .arena/
+
+# Win-probability curves exported for game twins (licensed CFBD numbers)
+.stories/

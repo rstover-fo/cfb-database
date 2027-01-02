@@ -42,6 +42,13 @@ def test_prediction_query_reads_the_spread_only_through_both_columns():
     assert "spread" not in LINE_SPREAD.sub("", query)
 
 
+def test_whole_point_query_differs_only_in_the_spread_expression():
+    expected = LINE_SPREAD.sub(
+        "CAST(spread AS double precision) AS spread", predictions.MARKET_SNAPSHOTS_QUERY
+    )
+    assert predictions.MARKET_SNAPSHOTS_WHOLE_POINT_QUERY == expected
+
+
 def test_view_reads_the_spread_only_through_both_columns():
     select = _code(VIEW).split("COMMENT ON VIEW", 1)[0]
     assert len(LINE_SPREAD.findall(select)) == 1
@@ -112,9 +119,10 @@ def test_manifests_list_the_migration_after_087(name):
 
 
 class _Cursor:
-    def __init__(self, rows):
+    def __init__(self, rows, has_half_points=True):
         self.rows = rows
-        self.executed = None
+        self.has_half_points = has_half_points
+        self.executed = []
 
     def __enter__(self):
         return self
@@ -122,16 +130,19 @@ class _Cursor:
     def __exit__(self, *_):
         return False
 
-    def execute(self, query, params):
-        self.executed = (query, params)
+    def execute(self, query, params=None):
+        self.executed.append((query, params))
+
+    def fetchone(self):
+        return (self.has_half_points,)
 
     def fetchall(self):
         return self.rows
 
 
 class _Connection:
-    def __init__(self, rows):
-        self.only_cursor = _Cursor(rows)
+    def __init__(self, rows, has_half_points=True):
+        self.only_cursor = _Cursor(rows, has_half_points)
 
     def cursor(self):
         return self.only_cursor
@@ -148,13 +159,30 @@ def test_fetched_lines_keep_half_points_zero_and_missing():
     )
     market = predictions.fetch_market_from_snapshots(conn, [1, 2, 3, 4])
 
-    assert conn.only_cursor.executed == (predictions.MARKET_SNAPSHOTS_QUERY, ([1, 2, 3, 4],))
+    assert conn.only_cursor.executed[-1] == (predictions.MARKET_SNAPSHOTS_QUERY, ([1, 2, 3, 4],))
     assert {game: line["spread"] for game, line in market.items()} == {
         1: -3.5,
         2: -7.0,
         3: 0.0,
         4: None,
     }
+
+
+def test_column_is_checked_on_every_fetch():
+    conn = _Connection([], has_half_points=False)
+    cursor = conn.only_cursor
+
+    predictions.fetch_market_from_snapshots(conn, [1])
+    cursor.has_half_points = True
+    predictions.fetch_market_from_snapshots(conn, [1])
+
+    checks, reads = cursor.executed[::2], cursor.executed[1::2]
+    assert len(checks) == 2
+    assert all("pg_catalog.pg_attribute" in query for query, _ in checks)
+    assert [query for query, _ in reads] == [
+        predictions.MARKET_SNAPSHOTS_WHOLE_POINT_QUERY,
+        predictions.MARKET_SNAPSHOTS_QUERY,
+    ]
 
 
 GAME = {

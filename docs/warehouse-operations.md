@@ -416,6 +416,9 @@ COALESCE(spread__v_double, CAST(spread AS double precision)) AS spread
 If both are ever set, the second column wins, because the first cannot hold a half
 point. `betting.lines` is not split.
 
+dlt adds `spread__v_double` only when it first loads a half point. Until then the
+prediction scripts read `spread` alone. They check for the column on every read.
+
 Do not add a dlt type hint for `spread`, and do not change the column's type. dlt
 keeps its own copy of the schema, so the split comes back, or Postgres rounds the
 half points.

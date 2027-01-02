@@ -106,6 +106,45 @@ def db(warehouse_db):  # noqa: F811
     return conn
 
 
+def test_lines_are_read_before_and_after_the_half_point_column_exists(warehouse_db):  # noqa: F811
+    conn, _ = warehouse_db
+    # The table as dlt creates it before its first half-point load.
+    query(conn, "CREATE SCHEMA betting")
+    query(
+        conn,
+        "CREATE TABLE betting.line_snapshots "
+        "(captured_at timestamptz, game_id bigint, provider varchar, spread bigint)",
+    )
+    for game_id, whole in ((1, -7), (2, 0), (3, None)):
+        insert(
+            conn,
+            "betting.line_snapshots",
+            captured_at=NOW,
+            game_id=game_id,
+            provider="consensus",
+            spread=whole,
+        )
+
+    def lines():
+        market = predictions.fetch_market_from_snapshots(conn, [1, 2, 3, 4])
+        conn.rollback()
+        return {game_id: row["spread"] for game_id, row in market.items()}
+
+    assert lines() == {1: -7.0, 2: 0.0, 3: None}
+
+    query(conn, "ALTER TABLE betting.line_snapshots ADD COLUMN spread__v_double double precision")
+    insert(
+        conn,
+        "betting.line_snapshots",
+        captured_at=NOW,
+        game_id=4,
+        provider="consensus",
+        spread__v_double=-3.5,
+    )
+
+    assert lines() == {1: -7.0, 2: 0.0, 3: None, 4: -3.5}
+
+
 def test_predictions_and_view_read_every_kind_of_line(db):
     for game_id, (whole, half, _) in LINES.items():
         add_line(db, game_id, whole, half)

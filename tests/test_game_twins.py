@@ -142,11 +142,19 @@ def test_game_length_barely_matters():
 
 def test_gap_is_the_root_mean_square_difference():
     low, high = game(1, np.full(100, 0.5)), game(2, np.full(100, 0.6))
-    # The 49 points before the win differ by 0.1, except the last step into the win.
-    steps = np.linspace(0, 100, 50)
-    expected = [0.1 if step <= 99 else 0.1 * (100 - step) for step in steps]
+    # The 49 points before the win differ by 0.1. The win itself is the same.
     ((gap, _),) = nearest(low, [low, high])
-    assert gap == pytest.approx(np.sqrt(np.mean(np.square(expected))))
+    assert gap == pytest.approx(np.sqrt(49 * 0.1**2 / 50))
+
+
+@pytest.mark.parametrize("home_won", [True, False])
+@pytest.mark.parametrize("plays", [80, 98, 150])
+def test_a_last_play_swing_changes_the_gap(plays, home_won):
+    low, high = np.full(plays, 0.5), np.full(plays, 0.5)
+    low[-1], high[-1] = 0.01, 0.99
+    first, second = game(1, low, home_won=home_won), game(2, high, home_won=home_won)
+    ((gap, _),) = nearest(first, [first, second])
+    assert gap == pytest.approx(0.98 / np.sqrt(50))
 
 
 def test_twins_are_nearest_first_then_by_game_id():

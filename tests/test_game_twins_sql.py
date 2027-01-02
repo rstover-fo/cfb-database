@@ -98,6 +98,23 @@ def unscored_ending() -> list[dict]:
     return rows
 
 
+def corrected_home_score() -> list[dict]:
+    """An earlier row shows the final score. The last row with a probability takes it back."""
+    rows = play_rows(18)
+    rows[94] |= {"home_score": 28, "away_score": 21}
+    rows[95] |= {"home_score": 19, "away_score": 21}
+    for row in rows[96:]:
+        row |= {"home_win_probability": None, "home_score": 28, "away_score": 21}
+    return rows
+
+
+def scores_from_different_plays() -> list[dict]:
+    """Each side's highest score matches the final, but the last row is 9 away points short."""
+    rows = play_rows(19, final=(28, 12))
+    rows[94] |= {"home_score": 0, "away_score": 21}
+    return rows
+
+
 def seed(conn) -> dict[int, str]:
     """One game per case. Returns the expected status of every game that should appear."""
     cases = {
@@ -118,6 +135,8 @@ def seed(conn) -> dict[int, str]:
         15: ("ok", play_rows(15, plays=80)),
         16: ("wrong_home", [row | {"home_id": None} for row in play_rows(16)]),
         17: ("cut_off", unscored_ending()),
+        18: ("cut_off", corrected_home_score()),
+        19: ("cut_off", scores_from_different_plays()),
     }
     for game_id, (_, rows) in cases.items():
         add_game(conn, game_id, points=(21, 21) if game_id == 3 else (28, 21))
@@ -178,7 +197,7 @@ def test_export_to_twins(db):
     writer.writerows(rows)
     games = twins.parse_curves(io.StringIO(out.getvalue()), "curves.csv")
     report = twins.twins_report(games, 1)
-    assert "5 usable games, 12 without a usable curve" in report
+    assert "5 usable games, 14 without a usable curve" in report
     # Games 11 and 14 have exactly the same curve as game 1.
     assert report.count("gap 0.0, close: Home 28, Away 21") >= 2
 

@@ -173,8 +173,11 @@ curves AS (
         COUNT(home_win_probability) AS probabilities,
         MIN(home_win_probability) AS lowest,
         MAX(home_win_probability) AS highest,
-        COALESCE(MAX(home_score) FILTER (WHERE home_win_probability IS NOT NULL), 0) AS home_seen,
-        COALESCE(MAX(away_score) FILTER (WHERE home_win_probability IS NOT NULL), 0) AS away_seen,
+        -- Both scores come from the last play with a probability, so a correction counts.
+        COALESCE((ARRAY_AGG(home_score ORDER BY play_number DESC NULLS LAST)
+            FILTER (WHERE home_win_probability IS NOT NULL))[1], 0) AS home_seen,
+        COALESCE((ARRAY_AGG(away_score ORDER BY play_number DESC NULLS LAST)
+            FILTER (WHERE home_win_probability IS NOT NULL))[1], 0) AS away_seen,
         COALESCE(BOOL_OR(wrong_home), false) AS wrong_home,
         COALESCE(BOOL_OR(score_drop), false) AS score_drop,
         STRING_AGG(
@@ -329,10 +332,13 @@ def winner_curve(game: Game) -> np.ndarray:
 
 
 def shape(game: Game) -> np.ndarray:
-    """The winner's curve, then the win itself, at POINTS evenly spaced steps."""
-    curve = np.append(winner_curve(game), 1.0)
-    steps = np.linspace(0, len(curve) - 1, POINTS)
-    return np.interp(steps, np.arange(len(curve)), curve)
+    """POINTS - 1 evenly spaced steps from the winner's first play to last, then the win.
+
+    The win is added after sampling, so the chance before the last play is always kept.
+    """
+    curve = winner_curve(game)
+    steps = np.linspace(0, len(curve) - 1, POINTS - 1)
+    return np.append(np.interp(steps, np.arange(len(curve)), curve), 1.0)
 
 
 def find_twins(

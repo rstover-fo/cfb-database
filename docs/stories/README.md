@@ -45,8 +45,10 @@ one out because its twins look wrong.
 ## How a match is made
 
 1. Put the plays in order by `play_number`. `play_id` is text and sorts wrongly.
-2. Take the eventual winner's chance before each play, then add the win itself.
-3. Reduce it to 50 evenly spaced points.
+2. Take the eventual winner's chance before each play.
+3. Reduce it to 49 evenly spaced points, from the first play to the last, then add the win itself
+   as the 50th. The 49th is always the chance before the last recorded play, so a swing on that
+   play counts.
 4. The **gap** is the root mean square difference between two curves, in percentage points.
    10 or less is called close.
 

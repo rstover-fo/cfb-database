@@ -4,6 +4,8 @@ stub-based tests only -- no live DB, no network.
 
 from datetime import date
 
+import pytest
+
 from src.pipelines.sources.flatfile_parsers import availability
 from src.pipelines.utils.file_fetcher import FetchedFile
 
@@ -367,3 +369,114 @@ class TestArchiveGapsArePermanent:
         assert set(availability.PERMANENT_GAPS).issubset(set(result["gaps"]))
         assert "B1G" not in result["gaps"]
         assert result["new"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Football availability reports only
+# ---------------------------------------------------------------------------
+
+MEDIA = "bigten.org/api/media/file"
+UUID = "899ca8f3-51fd-4db0-b152-47d7925f615c"
+BOWLS = "https://s3.amazonaws.com/bigten.org/documents/2024/1/1/FB_Reporting_Bowls_ALL.pdf"
+ARCHIVED_BY_MISTAKE = [
+    f"https://{MEDIA}/2026_WTEN_Record_Book.pdf",
+    f"https://{MEDIA}/2025-26_MTEN_Record%20Books%20V4.pdf",
+    f"https://{MEDIA}/2025_B1G_WVB_Record_Book.pdf",
+    f"https://{MEDIA}/2025-26%20MSWM%20Media%20Guide-1.pdf",
+    f"https://{MEDIA}/2025-26%20WSWIM%20Record%20Book-1.pdf",
+    f"http://{MEDIA}/2025-26%20B1G%20WBB%20Media%20Guide-3.pdf",
+    f"http://{MEDIA}/2026_B1G_Softball_Record_Book.pdf",
+]
+
+
+class TestFootballReportsOnly:
+    @pytest.mark.parametrize("url", [LINK_A, BOWLS, LINK_B])
+    def test_known_reports_are_kept(self, url):
+        assert availability.is_football_availability_report(url)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "FBReportingWeek12.pdf",
+            "fbreporting-wk3.pdf",
+            "Football%20Availability%20Report.pdf",
+            "FB_Reporting_Championship.pdf",
+            "2023FB_Reporting_Championship.pdf",
+            "FB2023_Reporting_Championship.pdf",
+            f"{UUID}-Week_3_Report.pdf",
+            f"{UUID}-Bowl-Reports.PDF",
+        ],
+    )
+    def test_renamed_reports_are_kept(self, name):
+        assert availability.is_football_availability_report(f"https://{MEDIA}/{name}")
+
+    def test_link_text_can_identify_a_report(self):
+        url = f"https://{MEDIA}/{UUID}.pdf"
+
+        assert availability.is_football_availability_report(url, "Week 5 Availability Report")
+        assert not availability.is_football_availability_report(url)
+
+    @pytest.mark.parametrize("url", ARCHIVED_BY_MISTAKE)
+    def test_files_archived_by_mistake_are_rejected(self, url):
+        assert not availability.is_football_availability_report(url)
+
+    @pytest.mark.parametrize(
+        ("name", "text"),
+        [
+            ("MBB_Availability_Report.pdf", ""),
+            ("2025MBB_Availability_Report.pdf", ""),
+            ("2026WBB_Week_5_Report.pdf", ""),
+            ("MBB2025_Availability_Report.pdf", ""),
+            ("Availability_Report.pdf", "2026WBB"),
+            ("Availability_Report.pdf", "Women's Basketball"),
+            ("Student-Athlete_Availability_Reporting_Policy_v3.pdf", ""),
+            ("FB_Record_Book.pdf", "Football Report"),
+            ("FB_Week_5_Notes.pdf", ""),
+            ("Annual_Report.pdf", ""),
+            ("FB_Reporting_Week_5.png", ""),
+        ],
+    )
+    def test_other_documents_are_rejected(self, name, text):
+        assert not availability.is_football_availability_report(f"https://{MEDIA}/{name}", text)
+
+    def test_link_text_is_collected(self):
+        html = (
+            f'<a href="{LINK_A}"><img src="x.png"></a> between '
+            f'<a href="{LINK_A}"><b>Week 5</b> Report</a><a name="top">ignored</a>'
+        )
+
+        assert availability._linked_files(html, "https://bigten.org/") == {LINK_A: "Week 5 Report"}
+
+    def test_only_reports_are_fetched_and_the_rest_is_logged(self, monkeypatch, caplog):
+        fake_conn = FakeConnection()
+        _patch_connect(monkeypatch, fake_conn)
+        links = [*ARCHIVED_BY_MISTAKE, LINK_A]
+        fetch = _index_only_fetcher(
+            index_html="".join(f'<a href="{url}">PDF</a>' for url in links),
+            pdf_responses={LINK_A: FetchedFile(content=b"%PDF-1.4", sha256="a", source_url=LINK_A)},
+        )
+
+        with caplog.at_level("WARNING"):
+            result = availability.archive("postgresql://fake", season=2025, fetch=fetch)
+
+        # Fetching a rejected link would raise in the fake fetcher and be logged.
+        assert not any("fetch failed for http" in m and "media/file" in m for m in caplog.messages)
+        assert [params[2] for params in fake_conn.inserted] == [LINK_A]
+        assert result == {"fetched": 5, "new": 1, "gaps": ["SEC", "B12", "CFP"], "rejected": 7}
+        [message] = [m for m in caplog.messages if "skipped 7 linked files" in m]
+        assert "2025-26_MTEN_Record Books V4.pdf" in message
+
+    def test_only_rejected_links_is_a_gap(self, monkeypatch):
+        fake_conn = FakeConnection()
+        _patch_connect(monkeypatch, fake_conn)
+        fetch = _index_only_fetcher(index_html="".join(f'"{url}" ' for url in ARCHIVED_BY_MISTAKE))
+
+        result = availability.archive("postgresql://fake", season=2025, fetch=fetch)
+
+        assert result == {
+            "fetched": 4,
+            "new": 0,
+            "gaps": ["SEC", "B12", "CFP", "B1G"],
+            "rejected": 7,
+        }
+        assert fake_conn.inserted == []

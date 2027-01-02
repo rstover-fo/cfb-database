@@ -646,7 +646,11 @@ only) and is pending a real Excel file from the user.
 Notes: Massey no-ops (`status=no_op_offseason`) until its CSV rolls to the current
 season (typically preseason); SEC/Big 12/CFP availability reports are served through a
 JS-only widget and are recorded as gaps -- Big Ten archives now, the rest need a
-headless-browser follow-up.
+headless-browser follow-up. Only football availability reports are archived: other linked
+files, such as record books, are skipped and named in a warning. A run that finds no
+football report records a `B1G` gap, even if it found other files.
+`scripts/parse_availability_reports.py` turns downloaded reports into quarterback rows; see
+`docs/plans/2027-01-01-did-not-appear-study.md`.
 
 ---
 

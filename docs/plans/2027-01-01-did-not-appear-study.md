@@ -86,8 +86,9 @@ ordinary role change or missing data. It is not a probability.
 ## Checking against official reports
 
 The archive, `raw.availability_reports`, holds PDF files only. It has no team, player or status columns,
-so someone has to read each PDF and type the quarterback rows into a CSV. Only Big Ten reports are
-archived.
+so the quarterback rows have to be taken from each PDF and put in a CSV. Use the script described in
+[Reading the PDFs with the script](#reading-the-pdfs-with-the-script), or type them by hand. Only Big Ten
+reports are archived.
 
 The CSV header must be exactly `game_date,team,player_name,status`:
 
@@ -111,9 +112,10 @@ Steps:
 2. **Check the inputs.** Paste the `checks` file. Any `review` needs an explanation first.
 3. **List the 2023 quarterbacks.** Paste the `flags` file. In the Supabase SQL editor, set the row limit
    to "No limit", because the default limit can hide rows.
-4. **Transcribe reports.** Open each `source_url` from step 1. For every Big Ten team in the report, add
-   its quarterbacks to a CSV, or one `none_listed` row if it lists none. Do this without looking at the
-   step 3 results.
+4. **Transcribe reports.** Use the script below on the downloaded PDFs. By hand: open each `source_url`
+   from step 1 and, for every Big Ten team with a game, add its quarterbacks to a CSV, or one
+   `none_listed` row if it lists none. Leave out teams on a bye. Do this without looking at the step 3
+   results.
 5. **Measure agreement.** No database password is needed; this prints SQL to paste:
 
    ```bash
@@ -125,6 +127,77 @@ Steps:
 
 Official reports are not perfect truth. "Questionable" players often play, so only `out` counts as
 agreement.
+
+### Reading the PDFs with the script
+
+`scripts/parse_availability_reports.py` reads local Big Ten PDFs and writes the CSV. It does not use a
+database. It needs [LiteParse](https://github.com/run-llama/liteparse), installed outside this repository.
+
+The reports do not print positions, and bowl reports do not print game dates. Export both first. Run each
+query in the Supabase SQL editor with the row limit set to "No limit", and download the result as CSV.
+
+`roster.csv`:
+
+```sql
+SELECT team,
+       year,
+       COALESCE(first_name, '') AS first_name,
+       COALESCE(last_name, '') AS last_name,
+       COALESCE(CAST(jersey AS text), '') AS jersey,
+       COALESCE("position", '') AS "position"
+FROM core.roster
+WHERE year = 2023
+  AND team IN ('Illinois', 'Indiana', 'Iowa', 'Maryland', 'Michigan', 'Michigan State', 'Minnesota',
+               'Nebraska', 'Northwestern', 'Ohio State', 'Penn State', 'Purdue', 'Rutgers', 'Wisconsin')
+ORDER BY team, last_name, first_name;
+```
+
+`schedule.csv`:
+
+```sql
+SELECT CAST(start_date AT TIME ZONE 'America/New_York' AS date) AS game_date, home_team, away_team
+FROM core.games
+WHERE season = 2023
+  AND season_type IN ('regular', 'postseason')
+  AND start_date IS NOT NULL
+  AND (home_conference = 'Big Ten' OR away_conference = 'Big Ten')
+ORDER BY 1, 2;
+```
+
+From 2024, add Oregon, UCLA, USC and Washington to the roster query.
+
+```bash
+.venv/bin/python scripts/parse_availability_reports.py <folder>/pdfs/*.pdf --season 2023 \
+  --roster <folder>/roster.csv --schedule <folder>/schedule.csv \
+  --output-dir <folder>/parsed --lit-bin <path to lit>
+```
+
+The output folder must be outside any git repository, because the files name students.
+
+| File | Use |
+|---|---|
+| `quarterbacks.csv` | Pass it to `agreement --report-file`. |
+| `players_to_review.csv` | Listed players whose position is unknown. |
+| `pages.csv` | What happened to each page, which tool read it, and why it was held back. No player names. |
+
+A team's game is written completely or not at all. Exit code 3 means that some pages were held back:
+
+- `players_to_review`: copy `players_to_review.csv` to another name, fill in `position` (`QB`, `WR` and so
+  on), and run again with `--positions <copy>`. A name that still fits two quarterbacks, or a
+  quarterback and a player with no settled position, stays held; type that game's rows by hand.
+- `reports_disagree`: two reports for one game differ, or one lists the team on a bye. Ignore the wrong
+  or older page with `--skip-page <first 8 characters of sha256>:<page>`.
+- `game_not_in_schedule`: check the season, and the opponent's spelling in `schedule.csv`.
+- A reason for an unreadable page: read that page yourself. An unreadable page also holds back the page
+  before it, because a long list could continue there. If its heading was read cleanly (period and
+  team), it also holds back that team's game in the other reports. `--skip-page` releases both.
+
+Teams on a bye are recorded in `pages.csv` but get no row, because there is no game to compare.
+
+If a page cannot be read and a local Ollama server has `llamaindex/ocria-1:q8_0`, that model reads it
+again. Such pages are marked `check_by_eye`. Use `--fallback off` to prevent this. The OCRia models have
+license limits for companies. `--ocr-backend none --fallback off` uses neither and is enough for PDFs with
+a text layer, such as the 2023 reports.
 
 ## Decision rule
 
